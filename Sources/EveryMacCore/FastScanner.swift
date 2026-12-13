@@ -1,0 +1,355 @@
+import Darwin
+import Foundation
+
+/// High-throughput parallel macOS directory scanner powered by POSIX `getattrlistbulk`.
+/// Reads filenames, object types, modification timestamps, and file sizes in bulk kernel batches
+/// without per-file `stat()` syscalls.
+public final class FastScanner: @unchecked Sendable {
+    public struct ScanResult: Sendable {
+        public let entries: [FileEntry]
+        public let skippedProtectedPaths: [String]
+        public let durationSeconds: Double
+    }
+
+    private static let bundleExtensions: Set<String> = [
+        "app", "photoslibrary", "framework", "kext", "bundle", "plugin",
+        "xcarchive", "xcodeproj", "xcworkspace", "playground", "pkg", "rtfd", "appex"
+    ]
+
+    public static func isBundlePath(_ path: String) -> Bool {
+        let ext = (path as NSString).pathExtension.lowercased()
+        return bundleExtensions.contains(ext)
+    }
+
+    public init() {}
+
+    /// Scans all configured roots in parallel and returns all discovered `FileEntry` records.
+    public func scan(
+        configuration: IndexConfiguration,
+        isCancelled: @escaping @Sendable () -> Bool = { false },
+        onProgress: (@Sendable (_ indexedCount: Int) -> Void)? = nil
+    ) -> ScanResult {
+        let startTime = CFAbsoluteTimeGetCurrent()
+
+        let excludedNames = Set(configuration.excludedDirectoryNames)
+        let excludedPrefixes = configuration.excludedPathPrefixes.map { Self.normalizePath($0) }
+        let skipBundles = configuration.skipBundleContents
+        let includeHidden = configuration.includeHiddenFiles
+
+        let lock = NSLock()
+        var pendingDirs: [String] = []
+        var visitedDirs = Set<String>()
+        var allEntries: [FileEntry] = []
+        allEntries.reserveCapacity(120_000)
+        var skippedProtected: [String] = []
+        var activeWorkers = 0
+        var lastReportedCount = 0
+
+        for rawRoot in configuration.roots {
+            let root = Self.normalizePath(rawRoot)
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: root, isDirectory: &isDir), isDir.boolValue {
+                if visitedDirs.insert(root).inserted {
+                    pendingDirs.append(root)
+                }
+            }
+        }
+
+        let workerCount = max(2, min(8, ProcessInfo.processInfo.activeProcessorCount))
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "com.everymac.scanner", qos: .userInitiated, attributes: .concurrent)
+
+        for _ in 0..<workerCount {
+            group.enter()
+            queue.async {
+                var attrList = attrlist()
+                attrList.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+                attrList.commonattr =
+                    attrgroup_t(ATTR_CMN_RETURNED_ATTRS) |
+                    attrgroup_t(ATTR_CMN_NAME) |
+                    attrgroup_t(ATTR_CMN_OBJTYPE) |
+                    attrgroup_t(ATTR_CMN_MODTIME)
+                attrList.fileattr = attrgroup_t(ATTR_FILE_DATALENGTH)
+
+                let bufferSize = 64 * 1024
+                let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 8)
+                defer { buffer.deallocate() }
+
+                var localEntries: [FileEntry] = []
+                localEntries.reserveCapacity(4096)
+                var localSubdirs: [String] = []
+                var localSkipped: [String] = []
+
+                while true {
+                    if isCancelled() { break }
+
+                    lock.lock()
+                    let nextDir: String?
+                    if let dir = pendingDirs.popLast() {
+                        activeWorkers += 1
+                        nextDir = dir
+                    } else {
+                        nextDir = nil
+                    }
+                    let done = (nextDir == nil && activeWorkers == 0)
+                    lock.unlock()
+
+                    if done { break }
+                    guard let currentDir = nextDir else {
+                        usleep(1000)
+                        continue
+                    }
+
+                    localSubdirs.removeAll(keepingCapacity: true)
+                    let openResult = Self.scanSingleDirectory(
+                        dirPath: currentDir,
+                        attrList: &attrList,
+                        buffer: buffer,
+                        bufferSize: bufferSize,
+                        excludedNames: excludedNames,
+                        excludedPrefixes: excludedPrefixes,
+                        includeHidden: includeHidden,
+                        skipBundles: skipBundles,
+                        entriesOut: &localEntries,
+                        subdirsOut: &localSubdirs
+                    )
+
+                    if openResult == EACCES || openResult == EPERM {
+                        localSkipped.append(currentDir)
+                    }
+
+                    lock.lock()
+                    activeWorkers -= 1
+                    for sub in localSubdirs {
+                        if visitedDirs.insert(sub).inserted {
+                            pendingDirs.append(sub)
+                        }
+                    }
+                    if localEntries.count >= 4096 {
+                        allEntries.append(contentsOf: localEntries)
+                        localEntries.removeAll(keepingCapacity: true)
+                        if allEntries.count - lastReportedCount >= 8000 {
+                            lastReportedCount = allEntries.count
+                            let countSnapshot = lastReportedCount
+                            lock.unlock()
+                            onProgress?(countSnapshot)
+                            continue
+                        }
+                    }
+                    lock.unlock()
+                }
+
+                if !localEntries.isEmpty || !localSkipped.isEmpty {
+                    lock.lock()
+                    allEntries.append(contentsOf: localEntries)
+                    skippedProtected.append(contentsOf: localSkipped)
+                    let finalCount = allEntries.count
+                    lock.unlock()
+                    onProgress?(finalCount)
+                }
+
+                group.leave()
+            }
+        }
+
+        group.wait()
+
+        let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+        return ScanResult(
+            entries: allEntries,
+            skippedProtectedPaths: skippedProtected.sorted(),
+            durationSeconds: elapsed
+        )
+    }
+
+    /// Scans a single directory (non-recursively) using `getattrlistbulk`.
+    /// Returns 0 on success or POSIX `errno` on failure to open.
+    @discardableResult
+    private static func scanSingleDirectory(
+        dirPath: String,
+        attrList: inout attrlist,
+        buffer: UnsafeMutableRawPointer,
+        bufferSize: Int,
+        excludedNames: Set<String>,
+        excludedPrefixes: [String],
+        includeHidden: Bool,
+        skipBundles: Bool,
+        entriesOut: inout [FileEntry],
+        subdirsOut: inout [String]
+    ) -> Int32 {
+        let fd = open(dirPath, O_RDONLY | O_DIRECTORY | O_NONBLOCK)
+        if fd < 0 {
+            return errno
+        }
+        defer { close(fd) }
+
+        let parentPrefix = dirPath == "/" ? "/" : dirPath + "/"
+
+        while true {
+            let count = getattrlistbulk(fd, &attrList, buffer, bufferSize, 0)
+            if count <= 0 {
+                break
+            }
+
+            var entryPtr = buffer
+            for _ in 0..<Int(count) {
+                let entryLength = Int(entryPtr.loadUnaligned(as: UInt32.self))
+                guard entryLength >= MemoryLayout<UInt32>.size + MemoryLayout<attribute_set_t>.size else {
+                    break
+                }
+
+                var cursor = entryPtr.advanced(by: MemoryLayout<UInt32>.size)
+                let returned = cursor.loadUnaligned(as: attribute_set_t.self)
+                cursor = cursor.advanced(by: MemoryLayout<attribute_set_t>.size)
+
+                var name: String?
+                if (returned.commonattr & attrgroup_t(ATTR_CMN_NAME)) != 0 {
+                    let nameRef = cursor.loadUnaligned(as: attrreference_t.self)
+                    let nameStart = cursor.advanced(by: Int(nameRef.attr_dataoffset))
+                    let cStr = nameStart.assumingMemoryBound(to: CChar.self)
+                    name = String(cString: cStr)
+                    cursor = cursor.advanced(by: MemoryLayout<attrreference_t>.size)
+                }
+
+                var objType: UInt32 = 0
+                if (returned.commonattr & attrgroup_t(ATTR_CMN_OBJTYPE)) != 0 {
+                    objType = cursor.loadUnaligned(as: UInt32.self)
+                    cursor = cursor.advanced(by: MemoryLayout<UInt32>.size)
+                }
+
+                var modSeconds: Int64 = 0
+                if (returned.commonattr & attrgroup_t(ATTR_CMN_MODTIME)) != 0 {
+                    let ts = cursor.loadUnaligned(as: timespec.self)
+                    modSeconds = Int64(ts.tv_sec)
+                    cursor = cursor.advanced(by: MemoryLayout<timespec>.size)
+                }
+
+                var fileSize: Int64 = 0
+                if (returned.fileattr & attrgroup_t(ATTR_FILE_DATALENGTH)) != 0 {
+                    fileSize = cursor.loadUnaligned(as: Int64.self)
+                }
+
+                entryPtr = entryPtr.advanced(by: entryLength)
+
+                guard let fileName = name, !fileName.isEmpty, fileName != ".", fileName != ".." else {
+                    continue
+                }
+
+                if !includeHidden && fileName.hasPrefix(".") {
+                    continue
+                }
+
+                let isDir = (objType == UInt32(VDIR.rawValue))
+                let fullPath = parentPrefix + fileName
+
+                if isDir {
+                    if excludedNames.contains(fileName) {
+                        continue
+                    }
+                    if isPrefixExcluded(path: fullPath, prefixes: excludedPrefixes) {
+                        continue
+                    }
+                }
+
+                let entry = FileEntry(
+                    path: fullPath,
+                    name: fileName,
+                    parentPath: dirPath,
+                    isDirectory: isDir,
+                    size: isDir ? 0 : fileSize,
+                    modifiedTimestamp: modSeconds
+                )
+                entriesOut.append(entry)
+
+                if isDir {
+                    if skipBundles && bundleExtensions.contains(entry.extensionLower) {
+                        continue
+                    }
+                    subdirsOut.append(fullPath)
+                }
+            }
+        }
+
+        return 0
+    }
+
+    /// Reads metadata for a single path (used by FSEvents incremental updates).
+    public static func statEntry(atPath path: String) -> FileEntry? {
+        var st = stat()
+        guard lstat(path, &st) == 0 else {
+            return nil
+        }
+
+        let isDir = (st.st_mode & S_IFMT) == S_IFDIR
+        let normalized = normalizePath(path)
+        let nsPath = normalized as NSString
+        let name = nsPath.lastPathComponent
+        let parent = nsPath.deletingLastPathComponent
+        guard !name.isEmpty, name != "/" else { return nil }
+
+        return FileEntry(
+            path: normalized,
+            name: name,
+            parentPath: parent,
+            isDirectory: isDir,
+            size: isDir ? 0 : Int64(st.st_size),
+            modifiedTimestamp: Int64(st.st_mtimespec.tv_sec)
+        )
+    }
+
+    public static func shouldSkipPath(_ path: String, configuration: IndexConfiguration) -> Bool {
+        let normalized = normalizePath(path)
+        let nsPath = normalized as NSString
+        let name = nsPath.lastPathComponent
+        if !configuration.includeHiddenFiles && name.hasPrefix(".") {
+            return true
+        }
+        let components = normalized.split(separator: "/")
+        let excludedNames = Set(configuration.excludedDirectoryNames)
+        for comp in components {
+            let s = String(comp)
+            if excludedNames.contains(s) {
+                return true
+            }
+            if !configuration.includeHiddenFiles && s.hasPrefix(".") {
+                return true
+            }
+        }
+        for prefix in configuration.excludedPathPrefixes {
+            let p = normalizePath(prefix)
+            if normalized == p || normalized.hasPrefix(p + "/") {
+                return true
+            }
+        }
+        if configuration.skipBundleContents {
+            // Skip files strictly inside a bundle, while keeping the bundle itself.
+            if components.count > 1 {
+                for comp in components.dropLast() {
+                    if let dot = comp.lastIndex(of: ".") {
+                        let ext = comp[comp.index(after: dot)...].lowercased()
+                        if bundleExtensions.contains(ext) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func isPrefixExcluded(path: String, prefixes: [String]) -> Bool {
+        for prefix in prefixes {
+            if path == prefix || path.hasPrefix(prefix + "/") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func normalizePath(_ path: String) -> String {
+        if path.count > 1 && path.hasSuffix("/") {
+            return String(path.dropLast())
+        }
+        return path
+    }
+}
