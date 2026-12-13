@@ -15,7 +15,7 @@ final class FloatingSearchWindowController: NSWindowController, QLPreviewPanelDa
     init(viewModel: SearchViewModel) {
         self.viewModel = viewModel
 
-        let panel = EveryMacPanel(
+        let panel = EveryMacWindow(
             contentRect: NSRect(x: 0, y: 0, width: 880, height: 560),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
@@ -27,7 +27,6 @@ final class FloatingSearchWindowController: NSWindowController, QLPreviewPanelDa
         panel.titlebarAppearsTransparent = true
         panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
-        panel.isFloatingPanel = true
         panel.minSize = NSSize(width: 680, height: 420)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isReleasedWhenClosed = false
@@ -150,7 +149,7 @@ final class FloatingSearchWindowController: NSWindowController, QLPreviewPanelDa
     }
 }
 
-final class EveryMacPanel: NSPanel {
+final class EveryMacWindow: NSWindow {
     weak var quickLookController: FloatingSearchWindowController?
 
     override var canBecomeKey: Bool { true }
