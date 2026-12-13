@@ -25,6 +25,7 @@ struct SearchRootView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .frame(minWidth: 680, idealWidth: 880, maxWidth: .infinity, minHeight: 420, idealHeight: 560, maxHeight: .infinity)
         .animation(.easeInOut(duration: 0.18), value: viewModel.toastMessage)
         .sheet(isPresented: $viewModel.showSettings) {
             SettingsView(viewModel: viewModel, preferences: preferences)

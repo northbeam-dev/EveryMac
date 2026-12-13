@@ -28,8 +28,8 @@ final class FloatingSearchWindowController: NSWindowController, QLPreviewPanelDa
         panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
         panel.isFloatingPanel = true
-        panel.minSize = NSSize(width: 680, height: 400)
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .moveToActiveSpace]
+        panel.minSize = NSSize(width: 680, height: 420)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isReleasedWhenClosed = false
         panel.setFrameAutosaveName("EveryMacMainWindowFrame")
 
@@ -43,7 +43,11 @@ final class FloatingSearchWindowController: NSWindowController, QLPreviewPanelDa
                 self?.applyPinnedState(pinned)
             }
         )
-        panel.contentViewController = NSHostingController(rootView: rootView)
+        let hosting = NSHostingController(rootView: rootView)
+        panel.contentViewController = hosting
+        if UserDefaults.standard.string(forKey: "NSWindow Frame EveryMacMainWindowFrame") == nil {
+            panel.setContentSize(NSSize(width: 880, height: 560))
+        }
 
         applyPinnedState(viewModel.preferences.isPinned)
         centerWindowIfFirstLaunch()
