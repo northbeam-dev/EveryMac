@@ -1,0 +1,17 @@
+User-agent: *
+Allow: /
+
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: GPTBot
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+Sitemap: https://northbeam-dev.github.io/EveryMac/sitemap.xml
+# LLM-friendly summary: https://northbeam-dev.github.io/EveryMac/llms.txt

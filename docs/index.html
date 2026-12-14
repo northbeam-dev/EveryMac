@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EveryMac — Everything for macOS | Ultra-Fast Native File Search App</title>
+  <meta name="description" content="EveryMac is a free, open-source, ultra-fast native Swift file search app for macOS inspired by Windows Everything. Instant getattrlistbulk + FSEvents indexing, native multi-file drag-and-drop to WeChat/Finder/Slack, QuickLook preview, ~2.1 MB." />
+  <meta name="keywords" content="Everything for Mac, macOS file search, Windows Everything alternative macOS, Spotlight alternative, fast file finder Mac, open source Mac file search, EveryMac, Mac 文件搜索工具, Mac版Everything" />
+  <link rel="canonical" href="https://northbeam-dev.github.io/EveryMac/" />
+  <meta name="robots" content="index, follow" />
+
+  <!-- Open Graph / Social -->
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="EveryMac — Everything for macOS" />
+  <meta property="og:description" content="Free, open-source (~2.1 MB) native Swift file search app for macOS inspired by Windows Everything. Instant local search, floating Always-on-Top window, native drag-and-drop, and QuickLook." />
+  <meta property="og:url" content="https://northbeam-dev.github.io/EveryMac/" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="EveryMac — Everything for macOS" />
+  <meta name="twitter:description" content="Ultra-fast, open-source native macOS file search inspired by Windows Everything. Drag & drop files straight into WeChat, Finder, Mail, or browsers." />
+
+  <!-- Structured Data: SoftwareApplication + FAQPage (GEO & SEO) -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "EveryMac",
+        "alternateName": ["Everything for macOS", "EveryMac File Search"],
+        "description": "Free, open-source, ultra-fast native macOS file search application inspired by Windows Everything (voidtools). Built in pure Swift using POSIX getattrlistbulk, binary index caching, and real-time FSEvents updates, with native multi-file drag-and-drop and QuickLook preview.",
+        "applicationCategory": "UtilitiesApplication",
+        "operatingSystem": "macOS 13.0+",
+        "softwareVersion": "1.0.0",
+        "fileSize": "2.1MB",
+        "url": "https://northbeam-dev.github.io/EveryMac/",
+        "downloadUrl": "https://github.com/northbeam-dev/EveryMac/releases/latest",
+        "codeRepository": "https://github.com/northbeam-dev/EveryMac",
+        "license": "https://opensource.org/licenses/MIT",
+        "isAccessibleForFree": true,
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "featureList": [
+          "Multi-threaded POSIX getattrlistbulk fast file indexing",
+          "Real-time macOS FSEvents incremental index updates",
+          "Binary index cache for near-instant startup",
+          "Native AppKit single and multi-file drag-and-drop",
+          "Always-on-Top floating window mode",
+          "Global Option+Space shortcut without Accessibility permission",
+          "Native macOS QuickLook preview (Space / Cmd+Y)",
+          "Everything-style query syntax (ext:, !exclude, path:, wildcards, regex)",
+          "Full CJK input method (IME) support",
+          "100% offline, open source (MIT), ~2.1 MB pure Swift binary"
+        ]
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "What is the best Windows Everything alternative for macOS?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "EveryMac is a free, open-source (~2.1 MB) native Swift macOS app inspired directly by Windows voidtools Everything. Unlike Spotlight wrappers, it maintains its own fast local index using POSIX getattrlistbulk and real-time FSEvents, displays a sortable Name/Path/Size/Modified table, stays pinned on top, and lets you drag multiple files straight into apps like WeChat, Slack, Finder, or Mail."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How is EveryMac different from macOS Spotlight?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "EveryMac does not depend on macOS Spotlight's mds index, does not disappear when you click another app or drag files, supports Everything-style query operators (ext:, !exclude, path:, wildcards, regex), and shows a classic multi-column sortable results table."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Is EveryMac free, open-source, and offline?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. EveryMac is released under the MIT License on GitHub, makes zero network requests, collects zero telemetry, and runs 100% locally on macOS 13 and later."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Mac 上有类似 Windows Everything 的免费开源文件搜索工具吗？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "EveryMac 是一款专为 macOS 开发的免费开源（MIT 协议）原生 Swift 文件搜索工具，体积仅约 2.1 MB。它基于 getattrlistbulk 多线程扫描与 FSEvents 实时监听，不依赖 Spotlight，支持菜单栏图标或 Option+Space 呼出、悬浮置顶、中文输入法、QuickLook 预览以及直接拖拽多选文件发送到微信和访达。"
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg: #0b1020;
+      --surface: #121a30;
+      --surface-2: #182340;
+      --text: #edf2ff;
+      --muted: #9eb0d6;
+      --accent: #3898ff;
+      --accent-2: #4ce1ff;
+      --border: rgba(255, 255, 255, 0.1);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Helvetica Neue", sans-serif;
+      background: radial-gradient(circle at 20% 0%, #172752 0%, var(--bg) 52%);
+      color: var(--text);
+      line-height: 1.65;
+    }
+    a { color: var(--accent-2); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .container { max-width: 960px; margin: 0 auto; padding: 32px 20px 80px; }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 48px; }
+    .brand { display: flex; align-items: center; gap: 12px; font-weight: 700; font-size: 20px; }
+    .logo-badge {
+      width: 38px; height: 38px; border-radius: 10px;
+      background: linear-gradient(135deg, #1055f0, #34c8ff);
+      display: grid; place-items: center; font-size: 19px; box-shadow: 0 6px 20px rgba(32,140,255,0.35);
+    }
+    nav { display: flex; gap: 18px; font-size: 14px; flex-wrap: wrap; }
+    .hero { text-align: center; padding: 20px 0 44px; }
+    .pill {
+      display: inline-block; font-size: 12.5px; font-weight: 600;
+      padding: 5px 14px; border-radius: 999px;
+      background: rgba(56, 152, 255, 0.16); color: #8ad3ff;
+      border: 1px solid rgba(56, 152, 255, 0.35); margin-bottom: 18px;
+    }
+    h1 { font-size: clamp(32px, 5vw, 52px); line-height: 1.15; margin: 0 0 16px; letter-spacing: -0.02em; }
+    .subtitle { font-size: 18px; color: var(--muted); max-width: 720px; margin: 0 auto 28px; }
+    .cta-row { display: flex; justify-content: center; gap: 14px; flex-wrap: wrap; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 13px 24px; border-radius: 12px; font-weight: 600; font-size: 15px;
+      transition: transform 0.12s ease, opacity 0.12s ease;
+    }
+    .btn:hover { transform: translateY(-1px); text-decoration: none; }
+    .btn-primary { background: linear-gradient(135deg, #1b72ff, #27b7ff); color: #fff; box-shadow: 0 8px 26px rgba(27,114,255,0.35); }
+    .btn-secondary { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); }
+    .meta-strip { margin-top: 18px; font-size: 13px; color: var(--muted); }
+    section { margin-top: 52px; }
+    h2 { font-size: 24px; margin: 0 0 18px; letter-spacing: -0.01em; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 16px; padding: 20px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 16.5px; color: #fff; }
+    .card p { margin: 0; font-size: 14px; color: var(--muted); }
+    table {
+      width: 100%; border-collapse: collapse; background: var(--surface);
+      border: 1px solid var(--border); border-radius: 14px; overflow: hidden; font-size: 14px;
+    }
+    th, td { padding: 12px 14px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { background: var(--surface-2); color: #fff; font-weight: 600; }
+    td { color: var(--muted); }
+    td strong { color: #fff; }
+    code {
+      background: rgba(255,255,255,0.08); padding: 2px 6px; border-radius: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: #b7e4ff;
+    }
+    .faq-item {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 18px 20px; margin-bottom: 12px;
+    }
+    .faq-item h3 { margin: 0 0 6px; font-size: 16px; }
+    .faq-item p { margin: 0; font-size: 14px; color: var(--muted); }
+    footer {
+      margin-top: 64px; padding-top: 24px; border-top: 1px solid var(--border);
+      display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+      font-size: 13px; color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <div class="logo-badge">⚡</div>
+        <span>EveryMac</span>
+      </div>
+      <nav>
+        <a href="#features">Features</a>
+        <a href="#comparison">Comparison</a>
+        <a href="#syntax">Syntax</a>
+        <a href="#faq">FAQ</a>
+        <a href="https://github.com/northbeam-dev/EveryMac/blob/main/README_ZH.md">中文文档</a>
+        <a href="https://github.com/northbeam-dev/EveryMac">GitHub</a>
+      </nav>
+    </header>
+
+    <main>
+      <div class="hero">
+        <div class="pill">Open-Source MIT · Pure Swift · ~2.1 MB · macOS 13+</div>
+        <h1>Windows Everything,<br />Reimagined Natively for macOS</h1>
+        <p class="subtitle">
+          Instant local filename search powered by <code>getattrlistbulk</code> + <code>FSEvents</code>.
+          Open with one click or <code>⌥ Space</code>, search in milliseconds, and drag single or multiple files straight into WeChat, Slack, Finder, Mail, or any browser.
+        </p>
+        <p class="subtitle" lang="zh-CN" style="font-size: 15.5px; margin-top: -12px;">
+          免费开源的 macOS 原生版 Everything：不依赖 Spotlight，毫秒出结果，窗口悬浮置顶，直接拖拽即可发送文件到微信、访达与浏览器。
+        </p>
+        <div class="cta-row">
+          <a class="btn btn-primary" href="https://github.com/northbeam-dev/EveryMac/releases/latest">Download EveryMac DMG</a>
+          <a class="btn btn-secondary" href="https://github.com/northbeam-dev/EveryMac">View Source on GitHub</a>
+        </div>
+        <div class="meta-strip">100% Offline · Zero Telemetry · Zero Electron · Full Chinese/CJK IME Support</div>
+      </div>
+
+      <section id="features">
+        <h2>Why Developers &amp; Mac Users Choose EveryMac</h2>
+        <div class="grid">
+          <div class="card">
+            <h3>Native Local Indexer</h3>
+            <p>Multi-threaded POSIX <code>getattrlistbulk</code> scans directories in bulk kernel batches, caches to disk for sub-second launch, and stays synced in real time with macOS <code>FSEvents</code>.</p>
+          </div>
+          <div class="card">
+            <h3>Drag &amp; Drop to Any App</h3>
+            <p>Built on native AppKit <code>NSTableView</code> <code>NSURL</code> dragging. Select one or multiple files and drop them straight into WeChat, Telegram, Slack, Mail, Finder, or browser uploads.</p>
+          </div>
+          <div class="card">
+            <h3>Always-on-Top Floating Window</h3>
+            <p>Pin the search window above other apps so clicking a chat window or dragging files never dismisses your search results.</p>
+          </div>
+          <div class="card">
+            <h3>Instant Preview &amp; File Copy</h3>
+            <p>Press <code>Space</code> or <code>⌘ Y</code> for native QuickLook preview, <code>⌘ C</code> to copy the file itself (paste straight into WeChat), or use the one-click action bar.</p>
+          </div>
+          <div class="card">
+            <h3>Zero Permission Friction</h3>
+            <p>Global <code>⌥ Space</code> hotkey uses Carbon <code>RegisterEventHotKey</code> — no Accessibility permission required. Works immediately on your Home folder, Applications, and external drives.</p>
+          </div>
+          <div class="card">
+            <h3>Tiny Pure Swift App</h3>
+            <p>Only ~2.1 MB with zero external dependencies and full Chinese/Japanese/Korean IME marked-text support (Apple Pinyin, WeType, Sogou, Rime).</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="comparison">
+        <h2>EveryMac vs Other macOS Search Tools</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Tool</th>
+              <th>Indexing Engine</th>
+              <th>Stays Open on Drag</th>
+              <th>Size</th>
+              <th>License</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>EveryMac</strong></td>
+              <td><strong>Local getattrlistbulk + FSEvents</strong></td>
+              <td><strong>Yes (Pin-on-Top)</strong></td>
+              <td><strong>~2.1 MB</strong></td>
+              <td><strong>MIT Open Source (Free)</strong></td>
+            </tr>
+            <tr>
+              <td>macOS Spotlight</td>
+              <td>System mds index</td>
+              <td>No (auto-closes)</td>
+              <td>Built-in</td>
+              <td>Proprietary</td>
+            </tr>
+            <tr>
+              <td>Raycast / Alfred</td>
+              <td>Spotlight wrapper</td>
+              <td>No (auto-closes)</td>
+              <td>~50–150 MB</td>
+              <td>Closed Core</td>
+            </tr>
+            <tr>
+              <td>Find Any File / EasyFind</td>
+              <td>Live disk crawl per query</td>
+              <td>Yes</td>
+              <td>~10–25 MB</td>
+              <td>Paid / Closed</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="syntax">
+        <h2>Everything-Style Search Syntax</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Query</th>
+              <th>Meaning</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><code>invoice 2026</code></td><td>Match files containing both terms (AND)</td></tr>
+            <tr><td><code>report !draft</code></td><td>Include <code>report</code> and exclude <code>draft</code></td></tr>
+            <tr><td><code>ext:pdf;docx;xlsx</code> or <code>*.png</code></td><td>Filter by one or multiple file extensions</td></tr>
+            <tr><td><code>path:Downloads pdf</code></td><td>Match against full folder path</td></tr>
+            <tr><td><code>IMG_2026*.jpg</code></td><td>Wildcard glob matching (<code>*</code> and <code>?</code>)</td></tr>
+            <tr><td><code>/^report_\d+\.pdf$/</code></td><td>Case-insensitive regular expression</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="faq">
+        <h2>Frequently Asked Questions / 常见问题</h2>
+        <div class="faq-item">
+          <h3>What is the closest Windows Everything alternative for macOS?</h3>
+          <p>EveryMac brings the exact workflow of voidtools Everything to macOS: independent local indexing, millisecond search-as-you-type, a sortable Name/Path/Size/Modified table, and effortless drag-and-drop in a tiny ~2.1 MB open-source Swift app.</p>
+        </div>
+        <div class="faq-item">
+          <h3>How do I build EveryMac from source?</h3>
+          <p>Clone <code>https://github.com/northbeam-dev/EveryMac.git</code> and run <code>./scripts/build_app.sh</code>. Only macOS 13+ and Xcode Command Line Tools are needed — no full Xcode installation required.</p>
+        </div>
+        <div class="faq-item" lang="zh-CN">
+          <h3>Mac 上寻找类似 Windows Everything 的轻量搜索软件？</h3>
+          <p>EveryMac 专为 macOS 打造，免费开源（MIT），不依赖系统 Spotlight，支持 <code>⌥ Space</code> 呼出、窗口置顶、中文输入法、QuickLook 预览以及直接拖出文件到微信/访达/浏览器发送。</p>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div>© 2026 EveryMac Contributors · Released under the <a href="https://github.com/northbeam-dev/EveryMac/blob/main/LICENSE">MIT License</a></div>
+      <div>
+        <a href="./llms.txt">llms.txt</a> ·
+        <a href="https://github.com/northbeam-dev/EveryMac">GitHub Repository</a> ·
+        <a href="https://github.com/northbeam-dev/EveryMac/releases/latest">Latest Release</a>
+      </div>
+    </footer>
+  </div>
+</body>
+</html>

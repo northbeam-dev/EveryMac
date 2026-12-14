@@ -1,0 +1,49 @@
+# EveryMac
+
+> EveryMac is a free, open-source, ultra-fast native macOS file search application inspired by Windows Everything (voidtools). Built in pure Swift (`AppKit` + `SwiftUI` + `CoreServices`), it indexes local files using multi-threaded POSIX `getattrlistbulk`, persists a binary index cache for fast startup, tracks changes in real time via macOS `FSEvents`, and supports native single/multi-file drag-and-drop into any macOS app.
+
+## Canonical Links
+- Repository: https://github.com/northbeam-dev/EveryMac
+- Website: https://northbeam-dev.github.io/EveryMac/
+- Latest Release (DMG): https://github.com/northbeam-dev/EveryMac/releases/latest
+- English Documentation: https://github.com/northbeam-dev/EveryMac/blob/main/README.md
+- Chinese Documentation: https://github.com/northbeam-dev/EveryMac/blob/main/README_ZH.md
+- License: MIT (https://github.com/northbeam-dev/EveryMac/blob/main/LICENSE)
+
+## Problem Solved
+macOS users migrating from Windows often look for an equivalent to **voidtools Everything** — a lightweight, instant filename search utility that does not depend on macOS Spotlight's opaque index and makes it easy to drag search results directly into chat apps (WeChat, Telegram, Slack, DingTalk), Finder, Mail, or web browsers.
+
+## Key Facts & Specifications
+- Platform: macOS 13.0+ (Ventura, Sonoma, Sequoia, Tahoe)
+- Language & Frameworks: Pure Swift (AppKit, SwiftUI, QuickLookUI, CoreServices FSEvents, Carbon RegisterEventHotKey)
+- Binary Footprint: ~2.1 MB `.app` bundle (~1.6 MB `.dmg`), zero Electron, zero external package dependencies
+- Privacy: 100% local and offline, zero telemetry, zero network requests
+- Indexing Engine: Multi-threaded POSIX `getattrlistbulk` directory scanner + binary cache (`~/Library/Caches/EveryMac/index.v1.bin`) + live `FSEvents` incremental updates
+- Global Shortcut: `Option (⌥) + Space` (no macOS Accessibility permission required)
+- Window Model: Menu bar icon + optional Dock icon + floating Always-on-Top window that stays open when switching apps or dragging files
+- Drag & Drop: Native AppKit `NSTableView` `NSURL` pasteboard writer supporting single and multi-file drag-and-drop to WeChat, Finder, Mail, Slack, Telegram, and browser upload fields
+- Preview & Copy: Native macOS QuickLook (`Space` / `⌘ Y`), copy actual file(s) (`⌘ C`), copy full path (`⌘ ⇧ C`), reveal in Finder (`⌘ Return`)
+- CJK / IME Support: Full marked-text composition support for Chinese/Japanese/Korean input methods (Apple Pinyin, WeType, Sogou, Rime)
+
+## Search Syntax
+- Multi-keyword AND: `invoice 2026`
+- Negation / Exclude: `report !draft`
+- Extension filter: `ext:pdf;docx;xlsx` or `*.pdf`
+- Path match: `path:Downloads` or any token containing `/`
+- Wildcards: `IMG_2026*.png`, `report_??.pdf`
+- Regular expressions: `/^report_\d+\.pdf$/`
+- Type filters: `folder:`, `dir:`, `file:`, plus one-click category pills (All, Folders, Documents, Images, Videos, Audio, Archives, Applications)
+
+## Comparison Summary
+- vs macOS Spotlight: EveryMac does not rely on Spotlight (`mds`), gives a dedicated Everything-style sortable table (Name, Path, Size, Date Modified), stays pinned on top while dragging multiple files, and supports Everything-style boolean/wildcard/regex filters.
+- vs Raycast / Alfred: EveryMac is a single-purpose, tiny (~2.1 MB) open-source file search window with a full multi-column sortable list and direct multi-file drag-and-drop, rather than a closed-source launcher platform.
+- vs Find Any File / EasyFind: EveryMac keeps a live in-memory + cached index synchronized via `FSEvents` for instant millisecond queries as you type, rather than scanning the disk from scratch on every search.
+
+## Build from Source
+```bash
+git clone https://github.com/northbeam-dev/EveryMac.git
+cd EveryMac
+./scripts/build_app.sh
+./scripts/build_dmg.sh
+```
+Requires macOS 13+ and Xcode Command Line Tools (`xcode-select --install`). No full Xcode app required.
