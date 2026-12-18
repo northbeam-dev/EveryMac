@@ -44,7 +44,7 @@ final class SearchViewModel: ObservableObject {
     var onHideWindow: (() -> Void)?
 
     private let searchQueue = DispatchQueue(label: "com.everymac.search", qos: .userInteractive)
-    private var searchGeneration: UInt64 = 0
+    private let searchGate = SearchGate()
     private var pendingSearchItem: DispatchWorkItem?
     private var toastDismissItem: DispatchWorkItem?
     private var pendingIndexRefreshItem: DispatchWorkItem?
@@ -183,19 +183,24 @@ final class SearchViewModel: ObservableObject {
 
     // MARK: - Search Scheduling
 
+    /// Coalesces bursts of FSEvents-driven index mutations into at most one
+    /// refresh search per interval. Debouncing on every event batch kept
+    /// re-scheduling the refresh while the disk was busy, which flooded the
+    /// serial search queue and left the UI stuck on stale generations.
     private func scheduleIndexRefreshSearch() {
-        pendingIndexRefreshItem?.cancel()
+        guard pendingIndexRefreshItem == nil else { return }
         let item = DispatchWorkItem { [weak self] in
-            self?.scheduleSearch(immediate: true)
+            guard let self else { return }
+            self.pendingIndexRefreshItem = nil
+            self.scheduleSearch(immediate: true)
         }
         pendingIndexRefreshItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: item)
     }
 
     private func scheduleSearch(immediate: Bool = false) {
         pendingSearchItem?.cancel()
-        searchGeneration &+= 1
-        let generation = searchGeneration
+        let generation = searchGate.issueToken()
 
         let request = SearchRequest(
             query: query,
@@ -209,10 +214,12 @@ final class SearchViewModel: ObservableObject {
         let execute = { [weak self] in
             guard let self else { return }
             self.searchQueue.async { [weak self] in
-                guard let self else { return }
+                // A newer query has already been scheduled: drop this stale job
+                // immediately instead of building an unbounded queue backlog.
+                guard let self, self.searchGate.isCurrent(generation) else { return }
                 let response = self.indexManager.search(request)
                 Task { @MainActor [weak self] in
-                    guard let self, self.searchGeneration == generation else { return }
+                    guard let self, self.searchGate.isCurrent(generation) else { return }
                     self.results = response.items
                     self.totalMatches = response.totalMatches
                     self.searchElapsedMs = response.elapsedMs
@@ -233,5 +240,29 @@ final class SearchViewModel: ObservableObject {
             // Tiny 15ms coalesce so rapid typing feels instant while skipping wasted intermediate scans.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.015, execute: item)
         }
+    }
+}
+
+/// Thread-safe token gate for coalescing search jobs.
+///
+/// FSEvents keeps mutating the index while hundreds of thousands of files live
+/// in the workspace, so a 0.2s debounce can enqueue search jobs faster than the
+/// serial queue drains them. Every queued job checks this gate before doing any
+/// work, so only the newest request actually scans the index.
+private final class SearchGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var latestToken: UInt64 = 0
+
+    func issueToken() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        latestToken &+= 1
+        return latestToken
+    }
+
+    func isCurrent(_ token: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return latestToken == token
     }
 }

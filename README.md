@@ -89,7 +89,7 @@ cd EveryMac
 # Build EveryMac.app (output: ./dist/EveryMac.app)
 ./scripts/build_app.sh
 
-# Build distributable DMG (output: ./dist/EveryMac-1.0.0-macOS.dmg)
+# Build distributable DMG (output: ./dist/EveryMac-1.0.1-macOS.dmg)
 ./scripts/build_dmg.sh
 ```
 

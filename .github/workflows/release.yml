@@ -18,7 +18,7 @@ jobs:
 
       - name: Build App & DMG
         env:
-          VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '1.0.0' }}
+          VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '1.0.1' }}
         run: |
           chmod +x scripts/build_app.sh scripts/build_dmg.sh scripts/generate_icon.swift
           ./scripts/build_app.sh

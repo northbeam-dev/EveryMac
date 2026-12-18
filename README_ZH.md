@@ -89,7 +89,7 @@ cd EveryMac
 # 编译并打包 EveryMac.app（输出在 dist/EveryMac.app）
 ./scripts/build_app.sh
 
-# 打包 DMG 安装包（输出在 dist/EveryMac-1.0.0-macOS.dmg）
+# 打包 DMG 安装包（输出在 dist/EveryMac-1.0.1-macOS.dmg）
 ./scripts/build_dmg.sh
 ```
 
