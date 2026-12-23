@@ -24,6 +24,7 @@ public final class IndexManager: @unchecked Sendable {
     private var lastScanDuration: Double?
     private var skippedProtectedPaths: [String] = []
     private var loadedFromCache = false
+    private var cacheDirty = false
     private var pendingCacheSaveWorkItem: DispatchWorkItem?
     private let workQueue = DispatchQueue(label: "com.everymac.indexmanager", qos: .userInitiated)
 
@@ -98,9 +99,20 @@ public final class IndexManager: @unchecked Sendable {
     public func stop() {
         lock.lock()
         cancelCurrentScan = true
+        let pendingSave = pendingCacheSaveWorkItem
+        pendingCacheSaveWorkItem = nil
+        let shouldFlush = cacheDirty && !entries.isEmpty
+        let snapshot = shouldFlush ? entries : []
+        cacheDirty = false
         lock.unlock()
+
+        pendingSave?.cancel()
         watcher?.stop()
         watcher = nil
+
+        if shouldFlush {
+            try? cache.save(entries: snapshot)
+        }
     }
 
     // MARK: - Private
@@ -198,48 +210,46 @@ public final class IndexManager: @unchecked Sendable {
 
     private func handleFSEvents(_ events: [FSEventsWatcher.FileEvent]) {
         let config = currentConfiguration()
-        var mutated = false
+        let pathFilter = FastScanner.PathFilter(configuration: config)
 
-        lock.lock()
+        // Deduplicate normalized paths within the same FSEvents batch and filter noisy paths before taking the lock.
+        var uniquePaths: [String] = []
+        uniquePaths.reserveCapacity(events.count)
+        var seen = Set<String>()
+        seen.reserveCapacity(events.count)
+
         for event in events {
             let path = event.path.count > 1 && event.path.hasSuffix("/")
                 ? String(event.path.dropLast())
                 : event.path
+            guard seen.insert(path).inserted else { continue }
+            if pathFilter.shouldSkip(path) { continue }
+            uniquePaths.append(path)
+        }
 
-            if FastScanner.shouldSkipPath(path, configuration: config) {
-                continue
-            }
+        guard !uniquePaths.isEmpty else { return }
 
+        var mutated = false
+        var newDirectoriesToScan: [String] = []
+
+        lock.lock()
+        let currentlyIndexing = isIndexing
+        for path in uniquePaths {
             if let updated = FastScanner.statEntry(atPath: path) {
                 let isNewDirectory = updated.isDirectory && pathToIndex[path] == nil
                 if let existingIndex = pathToIndex[path] {
-                    entries[existingIndex] = updated
+                    if entries[existingIndex] != updated {
+                        entries[existingIndex] = updated
+                        mutated = true
+                    }
                 } else {
                     pathToIndex[path] = entries.count
                     entries.append(updated)
+                    mutated = true
                 }
-                mutated = true
 
-                // If a newly created/moved directory appeared, also index its immediate subtree.
-                if isNewDirectory && !(config.skipBundleContents && FastScanner.isBundlePath(path)) {
-                    let subConfig = IndexConfiguration(
-                        roots: [path],
-                        excludedDirectoryNames: config.excludedDirectoryNames,
-                        excludedPathPrefixes: config.excludedPathPrefixes,
-                        includeHiddenFiles: config.includeHiddenFiles,
-                        skipBundleContents: config.skipBundleContents
-                    )
-                    lock.unlock()
-                    let subResult = scanner.scan(configuration: subConfig)
-                    lock.lock()
-                    for subEntry in subResult.entries {
-                        if let idx = pathToIndex[subEntry.path] {
-                            entries[idx] = subEntry
-                        } else {
-                            pathToIndex[subEntry.path] = entries.count
-                            entries.append(subEntry)
-                        }
-                    }
+                if isNewDirectory && !currentlyIndexing && !(config.skipBundleContents && FastScanner.isBundlePath(path)) {
+                    newDirectoriesToScan.append(path)
                 }
             } else {
                 // Path no longer exists -> remove entry (swap-remove in O(1))
@@ -275,24 +285,61 @@ public final class IndexManager: @unchecked Sendable {
         }
         lock.unlock()
 
+        // Scan any newly appeared subdirectories outside the lock (capped per batch to avoid storms).
+        if !newDirectoriesToScan.isEmpty {
+            let subConfig = IndexConfiguration(
+                roots: Array(newDirectoriesToScan.prefix(32)),
+                excludedDirectoryNames: config.excludedDirectoryNames,
+                excludedPathPrefixes: config.excludedPathPrefixes,
+                includeHiddenFiles: config.includeHiddenFiles,
+                skipBundleContents: config.skipBundleContents
+            )
+            let subResult = scanner.scan(configuration: subConfig)
+            if !subResult.entries.isEmpty {
+                lock.lock()
+                for subEntry in subResult.entries {
+                    if let idx = pathToIndex[subEntry.path] {
+                        entries[idx] = subEntry
+                    } else {
+                        pathToIndex[subEntry.path] = entries.count
+                        entries.append(subEntry)
+                    }
+                }
+                lock.unlock()
+                mutated = true
+            }
+        }
+
         if mutated {
             notifyStatus()
             onIndexMutated?()
-            scheduleDebouncedCacheSave()
+            scheduleThrottledCacheSave()
         }
     }
 
-    private func scheduleDebouncedCacheSave() {
-        pendingCacheSaveWorkItem?.cancel()
+    private func scheduleThrottledCacheSave() {
+        lock.lock()
+        cacheDirty = true
+        guard pendingCacheSaveWorkItem == nil else {
+            lock.unlock()
+            return
+        }
         let item = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             self.lock.lock()
-            let snapshot = self.entries
+            self.pendingCacheSaveWorkItem = nil
+            let shouldSave = self.cacheDirty
+            self.cacheDirty = false
+            let snapshot = shouldSave ? self.entries : []
             self.lock.unlock()
-            try? self.cache.save(entries: snapshot)
+            if shouldSave {
+                try? self.cache.save(entries: snapshot)
+            }
         }
         pendingCacheSaveWorkItem = item
-        DispatchQueue.global(qos: .background).asyncAfter(deadline: .now() + 8.0, execute: item)
+        lock.unlock()
+        // Persist incremental changes at most once every 60 seconds to avoid constant SSD churn.
+        DispatchQueue.global(qos: .background).asyncAfter(deadline: .now() + 60.0, execute: item)
     }
 
     private func notifyStatus() {

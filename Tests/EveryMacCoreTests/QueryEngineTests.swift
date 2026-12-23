@@ -98,6 +98,66 @@ struct EveryMacCoreSwiftTests {
         let r7 = QueryEngine.search(entries: entries, request: SearchRequest(query: ""))
         #expect(r7.items.first?.name == "项目资料")
     }
+
+    @Test("Default configuration excludes high-churn system and app-support directories")
+    func testDefaultExclusionsSkipNoisySystemPaths() {
+        let home = NSHomeDirectory()
+        let config = IndexConfiguration.default()
+        let filter = FastScanner.PathFilter(configuration: config)
+
+        #expect(filter.shouldSkip("\(home)/Library/Application Support/orca/agent.db-wal"))
+        #expect(filter.shouldSkip("\(home)/Library/Caches/Google/Chrome/Default/Cache/f_001"))
+        #expect(filter.shouldSkip("\(home)/Library/HTTPStorages/com.example/storage.sqlite"))
+        #expect(filter.shouldSkip("/Library/Caches/com.apple.iconservices.store/12345"))
+        #expect(filter.shouldSkip("/private/var/folders/n3/abc/T/tmp.xyz"))
+        #expect(!filter.shouldSkip("\(home)/Documents/project/report.pdf"))
+        #expect(!filter.shouldSkip("/Applications/Safari.app"))
+    }
+
+    @Test("QueryEngine top-K selection matches full sort identically including tie-breakers")
+    func testTopKSelectionMatchesFullSort() {
+        var entries: [FileEntry] = []
+        entries.reserveCapacity(1200)
+        for i in 0..<1200 {
+            let ts = Int64(1_700_000_000 + ((i * 7919) % 300))
+            let size = Int64((i * 104729) % 50_000)
+            entries.append(
+                FileEntry(
+                    path: "/Users/test/docs/file_\(String(format: "%04d", i)).txt",
+                    name: "file_\(String(format: "%04d", i)).txt",
+                    parentPath: "/Users/test/docs",
+                    isDirectory: false,
+                    size: size,
+                    modifiedTimestamp: ts
+                )
+            )
+        }
+
+        let response = QueryEngine.search(
+            entries: entries,
+            request: SearchRequest(query: "", sortField: .relevance, ascending: false, maxResults: 50)
+        )
+        let expected = entries.sorted { lhs, rhs in
+            if lhs.modifiedTimestamp != rhs.modifiedTimestamp {
+                return lhs.modifiedTimestamp > rhs.modifiedTimestamp
+            }
+            return lhs.lowerName < rhs.lowerName
+        }.prefix(50)
+
+        #expect(response.totalMatches == 1200)
+        #expect(response.items.count == 50)
+        #expect(response.items.map(\.path) == expected.map(\.path))
+
+        let bySize = QueryEngine.search(
+            entries: entries,
+            request: SearchRequest(query: "", sortField: .size, ascending: false, maxResults: 40)
+        )
+        let expectedSize = entries.sorted { lhs, rhs in
+            if lhs.size != rhs.size { return lhs.size > rhs.size }
+            return lhs.lowerName < rhs.lowerName
+        }.prefix(40)
+        #expect(bySize.items.map(\.path) == expectedSize.map(\.path))
+    }
 }
 #elseif canImport(XCTest)
 import XCTest

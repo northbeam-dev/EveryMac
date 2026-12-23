@@ -175,22 +175,45 @@ public struct IndexConfiguration: Codable, Equatable, Sendable {
             }
         }
 
-        let excludedNames = [
-            ".Trash",
-            ".git",
-            ".Spotlight-V100",
-            ".fseventsd",
-            ".DocumentRevisions-V100",
-            ".TemporaryItems",
-            "node_modules",
-            "__pycache__",
-            ".DerivedData"
-        ]
+        return IndexConfiguration(
+            roots: roots,
+            excludedDirectoryNames: Self.defaultExcludedDirectoryNames,
+            excludedPathPrefixes: Self.defaultExcludedPathPrefixes(home: home),
+            includeHiddenFiles: false,
+            skipBundleContents: true
+        )
+    }
 
-        let excludedPrefixes = [
+    public static let defaultExcludedDirectoryNames: [String] = [
+        ".Trash",
+        ".git",
+        ".Spotlight-V100",
+        ".fseventsd",
+        ".DocumentRevisions-V100",
+        ".TemporaryItems",
+        "node_modules",
+        "__pycache__",
+        ".DerivedData",
+        "DerivedData",
+        ".cache",
+        ".npm",
+        ".bun",
+        ".pnpm-store",
+        ".venv"
+    ]
+
+    public static func defaultExcludedPathPrefixes(home: String = NSHomeDirectory()) -> [String] {
+        [
             "\(home)/Library/Caches",
             "\(home)/Library/Logs",
-            "\(home)/Library/Application Support/MobileSync",
+            "\(home)/Library/Application Support",
+            "\(home)/Library/HTTPStorages",
+            "\(home)/Library/Preferences",
+            "\(home)/Library/SyncedPreferences",
+            "\(home)/Library/CloudKit",
+            "\(home)/Library/Keychains",
+            "\(home)/Library/Accounts",
+            "\(home)/Library/Assistant",
             "\(home)/Library/Containers",
             "\(home)/Library/Group Containers",
             "\(home)/Library/Developer",
@@ -203,15 +226,10 @@ public struct IndexConfiguration: Codable, Equatable, Sendable {
             "\(home)/Library/Cookies",
             "\(home)/Library/Biome",
             "\(home)/Library/Suggestions",
-            "\(home)/Library/Trial"
+            "\(home)/Library/Trial",
+            "/Library/Caches",
+            "/private/var",
+            "/System/Volumes"
         ]
-
-        return IndexConfiguration(
-            roots: roots,
-            excludedDirectoryNames: excludedNames,
-            excludedPathPrefixes: excludedPrefixes,
-            includeHiddenFiles: false,
-            skipBundleContents: true
-        )
     }
 }

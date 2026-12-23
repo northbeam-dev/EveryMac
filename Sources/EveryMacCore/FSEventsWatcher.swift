@@ -70,7 +70,6 @@ public final class FSEventsWatcher: @unchecked Sendable {
         let flags = FSEventStreamCreateFlags(
             kFSEventStreamCreateFlagUseCFTypes |
             kFSEventStreamCreateFlagFileEvents |
-            kFSEventStreamCreateFlagNoDefer |
             kFSEventStreamCreateFlagIgnoreSelf
         )
 
@@ -80,7 +79,7 @@ public final class FSEventsWatcher: @unchecked Sendable {
             &context,
             existingPaths as CFArray,
             FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
-            0.25,
+            1.0,
             flags
         ) else {
             return

@@ -1,6 +1,7 @@
 import AppKit
 import EveryMacCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Native AppKit `NSTableView` wrapper providing:
 /// - Smooth virtualized scrolling over thousands of matches
@@ -170,8 +171,26 @@ struct ResultsTableView: NSViewRepresentable {
 
         private let iconCache: NSCache<NSString, NSImage> = {
             let cache = NSCache<NSString, NSImage>()
-            cache.countLimit = 1000
+            cache.countLimit = 512
             return cache
+        }()
+
+        private lazy var folderIcon: NSImage = {
+            let img = NSWorkspace.shared.icon(for: .folder)
+            img.size = NSSize(width: 18, height: 18)
+            return img
+        }()
+
+        private lazy var genericFileIcon: NSImage = {
+            let img = NSWorkspace.shared.icon(for: .data)
+            img.size = NSSize(width: 18, height: 18)
+            return img
+        }()
+
+        private lazy var genericAppIcon: NSImage = {
+            let img = NSWorkspace.shared.icon(for: .applicationBundle)
+            img.size = NSSize(width: 18, height: 18)
+            return img
         }()
 
         private let byteFormatter: ByteCountFormatter = {
@@ -519,26 +538,57 @@ struct ResultsTableView: NSViewRepresentable {
         }
 
         private func cachedIcon(for entry: FileEntry) -> NSImage {
-            // Cache by extension for ordinary files, and by full path for `.app` bundles so each app shows its real icon.
-            let key: NSString
+            // IMPORTANT: Avoid `NSWorkspace.shared.icon(forFile:)` for regular files and folders.
+            // Calling `icon(forFile:)` on rapidly changing/transient files hits `iconservicesd`
+            // per path and can bloat `/Library/Caches/com.apple.iconservices.store` to hundreds of GB.
             if entry.category == .application {
-                key = entry.path as NSString
-            } else if entry.isDirectory {
-                key = "__folder__"
-            } else if !entry.extensionLower.isEmpty {
-                key = ("ext:" + entry.extensionLower) as NSString
-            } else {
-                key = "__generic_file__"
+                let key = ("app:" + entry.path) as NSString
+                if let cached = iconCache.object(forKey: key) {
+                    return cached
+                }
+                guard !Self.isTransientAppPath(entry.path),
+                      FileManager.default.fileExists(atPath: entry.path) else {
+                    return genericAppIcon
+                }
+                let icon = NSWorkspace.shared.icon(forFile: entry.path)
+                icon.size = NSSize(width: 18, height: 18)
+                iconCache.setObject(icon, forKey: key)
+                return icon
             }
 
+            if entry.isDirectory {
+                return folderIcon
+            }
+
+            let ext = entry.extensionLower
+            guard !ext.isEmpty, ext.count <= 16 else {
+                return genericFileIcon
+            }
+
+            let key = ("ext:" + ext) as NSString
             if let cached = iconCache.object(forKey: key) {
                 return cached
             }
 
-            let icon = NSWorkspace.shared.icon(forFile: entry.path)
+            // Use pure in-memory UTType lookup; ignore dynamic (`dyn.*`) types produced by
+            // random/temporary extensions so we never spam `iconservicesd` or evict real icons.
+            guard let utType = UTType(filenameExtension: ext), !utType.isDynamic else {
+                return genericFileIcon
+            }
+
+            let icon = NSWorkspace.shared.icon(for: utType)
             icon.size = NSSize(width: 18, height: 18)
             iconCache.setObject(icon, forKey: key)
             return icon
+        }
+
+        private static func isTransientAppPath(_ path: String) -> Bool {
+            let lower = path.lowercased()
+            return lower.contains("/caches/")
+                || lower.contains("/private/var/")
+                || lower.contains("/tmp/")
+                || lower.contains(".code_sign_clone")
+                || lower.contains("/deriveddata/")
         }
 
         private func displayPath(_ path: String) -> String {

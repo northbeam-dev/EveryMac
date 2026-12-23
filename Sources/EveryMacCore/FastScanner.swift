@@ -297,44 +297,61 @@ public final class FastScanner: @unchecked Sendable {
         )
     }
 
-    public static func shouldSkipPath(_ path: String, configuration: IndexConfiguration) -> Bool {
-        let normalized = normalizePath(path)
-        let nsPath = normalized as NSString
-        let name = nsPath.lastPathComponent
-        if !configuration.includeHiddenFiles && name.hasPrefix(".") {
-            return true
+    /// Precomputed, allocation-light path filter for high-volume FSEvents batches.
+    public struct PathFilter: Sendable {
+        private let excludedNames: Set<String>
+        private let excludedPrefixes: [String]
+        private let includeHiddenFiles: Bool
+        private let skipBundleContents: Bool
+
+        public init(configuration: IndexConfiguration) {
+            self.excludedNames = Set(configuration.excludedDirectoryNames)
+            self.excludedPrefixes = configuration.excludedPathPrefixes.map { FastScanner.normalizePath($0) }
+            self.includeHiddenFiles = configuration.includeHiddenFiles
+            self.skipBundleContents = configuration.skipBundleContents
         }
-        let components = normalized.split(separator: "/")
-        let excludedNames = Set(configuration.excludedDirectoryNames)
-        for comp in components {
-            let s = String(comp)
-            if excludedNames.contains(s) {
+
+        public func shouldSkip(_ path: String) -> Bool {
+            let normalized = FastScanner.normalizePath(path)
+
+            for prefix in excludedPrefixes {
+                if normalized == prefix || normalized.hasPrefix(prefix + "/") {
+                    return true
+                }
+            }
+
+            let components = normalized.split(separator: "/")
+            if let last = components.last, !includeHiddenFiles, last.hasPrefix(".") {
                 return true
             }
-            if !configuration.includeHiddenFiles && s.hasPrefix(".") {
-                return true
+
+            for comp in components {
+                let s = String(comp)
+                if excludedNames.contains(s) {
+                    return true
+                }
+                if !includeHiddenFiles && s.hasPrefix(".") {
+                    return true
+                }
             }
-        }
-        for prefix in configuration.excludedPathPrefixes {
-            let p = normalizePath(prefix)
-            if normalized == p || normalized.hasPrefix(p + "/") {
-                return true
-            }
-        }
-        if configuration.skipBundleContents {
-            // Skip files strictly inside a bundle, while keeping the bundle itself.
-            if components.count > 1 {
+
+            if skipBundleContents && components.count > 1 {
+                // Skip files strictly inside a bundle, while keeping the bundle itself.
                 for comp in components.dropLast() {
                     if let dot = comp.lastIndex(of: ".") {
                         let ext = comp[comp.index(after: dot)...].lowercased()
-                        if bundleExtensions.contains(ext) {
+                        if FastScanner.bundleExtensions.contains(ext) {
                             return true
                         }
                     }
                 }
             }
+            return false
         }
-        return false
+    }
+
+    public static func shouldSkipPath(_ path: String, configuration: IndexConfiguration) -> Bool {
+        PathFilter(configuration: configuration).shouldSkip(path)
     }
 
     private static func isPrefixExcluded(path: String, prefixes: [String]) -> Bool {

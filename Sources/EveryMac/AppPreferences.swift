@@ -6,6 +6,7 @@ public final class AppPreferences: ObservableObject {
 
     private let defaults = UserDefaults.standard
     private let configKey = "EveryMac.IndexConfiguration.v1"
+    private let configMigrationKey = "EveryMac.ConfigMigration.v1_0_2"
     private let pinnedKey = "EveryMac.IsPinned"
     private let dockIconKey = "EveryMac.ShowDockIcon"
     private let hotKeyKey = "EveryMac.HotKeyEnabled"
@@ -32,9 +33,24 @@ public final class AppPreferences: ObservableObject {
         self.hotKeyEnabled = defaults.object(forKey: hotKeyKey) as? Bool ?? true
 
         if let data = defaults.data(forKey: configKey),
-           let decoded = try? JSONDecoder().decode(IndexConfiguration.self, from: data) {
-            self.indexConfiguration = decoded
+           var decoded = try? JSONDecoder().decode(IndexConfiguration.self, from: data) {
+            if !defaults.bool(forKey: configMigrationKey) {
+                var existingPrefixes = Set(decoded.excludedPathPrefixes)
+                for prefix in IndexConfiguration.defaultExcludedPathPrefixes() where existingPrefixes.insert(prefix).inserted {
+                    decoded.excludedPathPrefixes.append(prefix)
+                }
+                var existingNames = Set(decoded.excludedDirectoryNames)
+                for name in IndexConfiguration.defaultExcludedDirectoryNames where existingNames.insert(name).inserted {
+                    decoded.excludedDirectoryNames.append(name)
+                }
+                defaults.set(true, forKey: configMigrationKey)
+                self.indexConfiguration = decoded
+                saveConfiguration()
+            } else {
+                self.indexConfiguration = decoded
+            }
         } else {
+            defaults.set(true, forKey: configMigrationKey)
             self.indexConfiguration = IndexConfiguration.default()
         }
     }

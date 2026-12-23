@@ -48,6 +48,8 @@ final class SearchViewModel: ObservableObject {
     private var pendingSearchItem: DispatchWorkItem?
     private var toastDismissItem: DispatchWorkItem?
     private var pendingIndexRefreshItem: DispatchWorkItem?
+    private var isWindowVisible: Bool = true
+    private var hasPendingIndexRefresh: Bool = false
 
     init(indexManager: IndexManager, preferences: AppPreferences = .shared) {
         self.indexManager = indexManager
@@ -181,21 +183,41 @@ final class SearchViewModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.2, execute: item)
     }
 
+    func setWindowVisible(_ visible: Bool) {
+        isWindowVisible = visible
+        if visible {
+            if hasPendingIndexRefresh {
+                hasPendingIndexRefresh = false
+                scheduleSearch(immediate: true)
+            }
+        } else {
+            pendingIndexRefreshItem?.cancel()
+            pendingIndexRefreshItem = nil
+        }
+    }
+
     // MARK: - Search Scheduling
 
     /// Coalesces bursts of FSEvents-driven index mutations into at most one
-    /// refresh search per interval. Debouncing on every event batch kept
-    /// re-scheduling the refresh while the disk was busy, which flooded the
-    /// serial search queue and left the UI stuck on stale generations.
+    /// refresh search per interval while the window is visible. When the window
+    /// is hidden, refreshes are deferred until it re-opens so idle CPU stays near 0%.
     private func scheduleIndexRefreshSearch() {
+        guard isWindowVisible else {
+            hasPendingIndexRefresh = true
+            return
+        }
         guard pendingIndexRefreshItem == nil else { return }
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pendingIndexRefreshItem = nil
+            guard self.isWindowVisible else {
+                self.hasPendingIndexRefresh = true
+                return
+            }
             self.scheduleSearch(immediate: true)
         }
         pendingIndexRefreshItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: item)
     }
 
     private func scheduleSearch(immediate: Bool = false) {

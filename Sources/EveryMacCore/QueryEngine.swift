@@ -294,8 +294,10 @@ public enum QueryEngine {
         switch request.sortField {
         case .relevance:
             if !hasQuery || primaryKeywords.isEmpty {
-                // When no search keyword is entered, show most recently modified files first!
-                result.sort { lhs, rhs in
+                // When no search keyword is entered, show most recently modified files first.
+                // Use O(N log K) bounded top-K selection when the candidate set is large
+                // instead of sorting hundreds of thousands of entries every time.
+                return selectTopK(result, limit: request.maxResults) { lhs, rhs in
                     if lhs.modifiedTimestamp != rhs.modifiedTimestamp {
                         return lhs.modifiedTimestamp > rhs.modifiedTimestamp
                     }
@@ -304,21 +306,18 @@ public enum QueryEngine {
             } else {
                 let firstKey = primaryKeywords[0]
                 // Score only once per entry to avoid recomputation inside sort comparator.
-                var scored = result.map { entry -> (Int, FileEntry) in
+                let scored = result.map { entry -> (Int, FileEntry) in
                     let score = relevanceScore(entry: entry, primary: firstKey, allKeywords: primaryKeywords)
                     return (score, entry)
                 }
-                scored.sort { a, b in
+                let topScored = selectTopK(scored, limit: request.maxResults) { a, b in
                     if a.0 != b.0 { return a.0 > b.0 }
                     if a.1.modifiedTimestamp != b.1.modifiedTimestamp {
                         return a.1.modifiedTimestamp > b.1.modifiedTimestamp
                     }
                     return a.1.lowerName < b.1.lowerName
                 }
-                if scored.count > request.maxResults {
-                    return scored.prefix(request.maxResults).map { $0.1 }
-                }
-                return scored.map { $0.1 }
+                return topScored.map { $0.1 }
             }
 
         case .name:
@@ -336,13 +335,13 @@ public enum QueryEngine {
             }
 
         case .size:
-            result.sort {
+            return selectTopK(result, limit: request.maxResults) {
                 if $0.size == $1.size { return $0.lowerName < $1.lowerName }
                 return request.ascending ? ($0.size < $1.size) : ($0.size > $1.size)
             }
 
         case .modifiedDate:
-            result.sort {
+            return selectTopK(result, limit: request.maxResults) {
                 if $0.modifiedTimestamp == $1.modifiedTimestamp { return $0.lowerName < $1.lowerName }
                 return request.ascending
                     ? ($0.modifiedTimestamp < $1.modifiedTimestamp)
@@ -354,6 +353,68 @@ public enum QueryEngine {
             return Array(result.prefix(request.maxResults))
         }
         return result
+    }
+
+    /// Returns the best `limit` items according to `areInIncreasingOrder` in O(N log K) time
+    /// using a bounded binary heap when `items.count > limit * 2`, falling back to standard sort otherwise.
+    static func selectTopK<T>(
+        _ items: [T],
+        limit: Int,
+        by areInIncreasingOrder: (T, T) -> Bool
+    ) -> [T] {
+        guard limit > 0, !items.isEmpty else { return [] }
+        if items.count <= limit * 2 {
+            var copy = items
+            copy.sort(by: areInIncreasingOrder)
+            if copy.count > limit {
+                return Array(copy.prefix(limit))
+            }
+            return copy
+        }
+
+        // Max-heap wrt `areInIncreasingOrder`: heap[0] is the WORST element currently kept,
+        // i.e. for any child c, `areInIncreasingOrder(c, parent)` is true (child is better than parent,
+        // so parent sits at top to be evicted first when a better candidate arrives).
+        var heap = Array(items.prefix(limit))
+
+        func siftDown(_ start: Int, count: Int) {
+            var root = start
+            while true {
+                let left = (root << 1) + 1
+                if left >= count { break }
+                let right = left + 1
+                // Pick the WORSE child (the one that should sit closer to the heap root).
+                var worst = root
+                if areInIncreasingOrder(heap[worst], heap[left]) {
+                    worst = left
+                }
+                if right < count && areInIncreasingOrder(heap[worst], heap[right]) {
+                    worst = right
+                }
+                if worst == root { break }
+                heap.swapAt(root, worst)
+                root = worst
+            }
+        }
+
+        // Heapify in O(K)
+        var idx = (limit >> 1) - 1
+        while idx >= 0 {
+            siftDown(idx, count: limit)
+            idx -= 1
+        }
+
+        // Scan remaining elements in O((N - K) log K)
+        for i in limit..<items.count {
+            let candidate = items[i]
+            if areInIncreasingOrder(candidate, heap[0]) {
+                heap[0] = candidate
+                siftDown(0, count: limit)
+            }
+        }
+
+        heap.sort(by: areInIncreasingOrder)
+        return heap
     }
 
     private static func relevanceScore(entry: FileEntry, primary: String, allKeywords: [String]) -> Int {

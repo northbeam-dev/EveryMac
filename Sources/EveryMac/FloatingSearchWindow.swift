@@ -8,7 +8,7 @@ import SwiftUI
 /// - Supports Always-on-Top pinning
 /// - Integrates native macOS QuickLook (`QLPreviewPanel`)
 @MainActor
-final class FloatingSearchWindowController: NSWindowController, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
+final class FloatingSearchWindowController: NSWindowController, NSWindowDelegate, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     private let viewModel: SearchViewModel
     private var previewURLs: [URL] = []
 
@@ -34,6 +34,7 @@ final class FloatingSearchWindowController: NSWindowController, QLPreviewPanelDa
 
         super.init(window: panel)
 
+        panel.delegate = self
         panel.quickLookController = self
 
         let rootView = SearchRootView(
@@ -82,6 +83,7 @@ final class FloatingSearchWindowController: NSWindowController, QLPreviewPanelDa
 
     func showWindowAndFocusSearch() {
         guard let window else { return }
+        viewModel.setWindowVisible(true)
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         DispatchQueue.main.async { [weak self] in
@@ -98,6 +100,21 @@ final class FloatingSearchWindowController: NSWindowController, QLPreviewPanelDa
             ql.orderOut(nil)
         }
         window?.orderOut(nil)
+        viewModel.setWindowVisible(false)
+    }
+
+    // MARK: - NSWindowDelegate
+
+    func windowWillClose(_ notification: Notification) {
+        viewModel.setWindowVisible(false)
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        viewModel.setWindowVisible(false)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        viewModel.setWindowVisible(true)
     }
 
     // MARK: - QuickLook
