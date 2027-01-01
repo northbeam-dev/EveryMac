@@ -50,6 +50,7 @@ final class SearchViewModel: ObservableObject {
     private var pendingIndexRefreshItem: DispatchWorkItem?
     private var isWindowVisible: Bool = true
     private var hasPendingIndexRefresh: Bool = false
+    private var pendingStatus: IndexManager.Status?
 
     init(indexManager: IndexManager, preferences: AppPreferences = .shared) {
         self.indexManager = indexManager
@@ -58,10 +59,13 @@ final class SearchViewModel: ObservableObject {
         indexManager.onStatusChanged = { [weak self] status in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.isIndexing = status.isIndexing
-                self.totalIndexed = status.totalIndexed
-                self.lastScanDuration = status.lastScanDuration
-                self.skippedProtectedCount = status.skippedProtectedPaths.count
+                if !self.isWindowVisible && !status.isIndexing {
+                    // Defer UI updates while the window is hidden/occluded so SwiftUI
+                    // performs zero background layout or CoreAnimation commits.
+                    self.pendingStatus = status
+                    return
+                }
+                self.applyStatus(status)
             }
         }
 
@@ -70,6 +74,22 @@ final class SearchViewModel: ObservableObject {
                 guard let self else { return }
                 self.scheduleIndexRefreshSearch()
             }
+        }
+    }
+
+    private func applyStatus(_ status: IndexManager.Status) {
+        if self.isIndexing != status.isIndexing {
+            self.isIndexing = status.isIndexing
+        }
+        if self.totalIndexed != status.totalIndexed {
+            self.totalIndexed = status.totalIndexed
+        }
+        if self.lastScanDuration != status.lastScanDuration {
+            self.lastScanDuration = status.lastScanDuration
+        }
+        let skippedCount = status.skippedProtectedPaths.count
+        if self.skippedProtectedCount != skippedCount {
+            self.skippedProtectedCount = skippedCount
         }
     }
 
@@ -184,8 +204,13 @@ final class SearchViewModel: ObservableObject {
     }
 
     func setWindowVisible(_ visible: Bool) {
+        guard isWindowVisible != visible else { return }
         isWindowVisible = visible
         if visible {
+            if let deferred = pendingStatus {
+                pendingStatus = nil
+                applyStatus(deferred)
+            }
             if hasPendingIndexRefresh {
                 hasPendingIndexRefresh = false
                 scheduleSearch(immediate: true)

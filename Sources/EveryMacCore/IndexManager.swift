@@ -3,7 +3,7 @@ import Foundation
 /// Coordinates disk cache loading, parallel `FastScanner` indexing,
 /// real-time `FSEventsWatcher` incremental updates, and thread-safe search queries.
 public final class IndexManager: @unchecked Sendable {
-    public struct Status: Sendable {
+    public struct Status: Sendable, Equatable {
         public let isIndexing: Bool
         public let totalIndexed: Int
         public let lastScanDuration: Double?
@@ -15,6 +15,7 @@ public final class IndexManager: @unchecked Sendable {
     private var entries: [FileEntry] = []
     private var pathToIndex: [String: Int] = [:]
     private var configuration: IndexConfiguration
+    private var cachedPathFilter: FastScanner.PathFilter
     private let cache: IndexCache
     private let scanner = FastScanner()
     private var watcher: FSEventsWatcher?
@@ -26,6 +27,17 @@ public final class IndexManager: @unchecked Sendable {
     private var loadedFromCache = false
     private var cacheDirty = false
     private var pendingCacheSaveWorkItem: DispatchWorkItem?
+    private var lastIncrementalStatusNotifyTime: CFAbsoluteTime = 0
+
+    // Coalescing buffer for high-frequency FSEvents bursts
+    private let fsEventProcessQueue = DispatchQueue(label: "com.everymac.fsevents.process", qos: .background)
+    private let subScanQueue = DispatchQueue(label: "com.everymac.fsevents.subscan", qos: .background)
+    private var pendingEventPaths: Set<String> = []
+    private var fsEventFlushScheduled = false
+    private static let maxPathsPerFSEventFlush = 1500
+    private static let fsEventCoalesceSeconds: TimeInterval = 0.6
+    private static let incrementalCacheSaveInterval: TimeInterval = 300.0
+
     private let workQueue = DispatchQueue(label: "com.everymac.indexmanager", qos: .userInitiated)
 
     public var onStatusChanged: (@Sendable (Status) -> Void)?
@@ -33,6 +45,7 @@ public final class IndexManager: @unchecked Sendable {
 
     public init(configuration: IndexConfiguration = .default(), cache: IndexCache = IndexCache()) {
         self.configuration = configuration
+        self.cachedPathFilter = FastScanner.PathFilter(configuration: configuration)
         self.cache = cache
     }
 
@@ -71,8 +84,10 @@ public final class IndexManager: @unchecked Sendable {
     }
 
     public func updateConfiguration(_ newConfig: IndexConfiguration, rebuild: Bool = true) {
+        let newFilter = FastScanner.PathFilter(configuration: newConfig)
         lock.lock()
         configuration = newConfig
+        cachedPathFilter = newFilter
         lock.unlock()
 
         startWatching()
@@ -170,7 +185,7 @@ public final class IndexManager: @unchecked Sendable {
             onIndexMutated?()
 
             let snapshot = result.entries
-            DispatchQueue.global(qos: .utility).async { [cache] in
+            DispatchQueue.global(qos: .background).async { [cache] in
                 try? cache.save(entries: snapshot)
             }
         } else {
@@ -191,6 +206,7 @@ public final class IndexManager: @unchecked Sendable {
         if let duration { self.lastScanDuration = duration }
         self.skippedProtectedPaths = skipped
         self.loadedFromCache = fromCache
+        self.cacheDirty = false
         lock.unlock()
     }
 
@@ -202,40 +218,85 @@ public final class IndexManager: @unchecked Sendable {
 
         watcher?.stop()
         let newWatcher = FSEventsWatcher { [weak self] events in
-            self?.handleFSEvents(events)
+            self?.enqueueFSEvents(events)
         }
         newWatcher.start(paths: roots)
         self.watcher = newWatcher
     }
 
-    private func handleFSEvents(_ events: [FSEventsWatcher.FileEvent]) {
-        let config = currentConfiguration()
-        let pathFilter = FastScanner.PathFilter(configuration: config)
+    /// Filters noisy paths using the cached allocation-free `PathFilter`, then merges
+    /// surviving paths into a coalesced set so rapid bursts only trigger one background flush.
+    private func enqueueFSEvents(_ events: [FSEventsWatcher.FileEvent]) {
+        lock.lock()
+        let filter = cachedPathFilter
+        let currentlyIndexing = isIndexing
+        lock.unlock()
 
-        // Deduplicate normalized paths within the same FSEvents batch and filter noisy paths before taking the lock.
-        var uniquePaths: [String] = []
-        uniquePaths.reserveCapacity(events.count)
-        var seen = Set<String>()
-        seen.reserveCapacity(events.count)
+        // While a full scan is in flight, incremental updates will be superseded anyway.
+        if currentlyIndexing { return }
 
+        var filtered: [String] = []
+        filtered.reserveCapacity(min(events.count, 256))
         for event in events {
-            let path = event.path.count > 1 && event.path.hasSuffix("/")
-                ? String(event.path.dropLast())
-                : event.path
-            guard seen.insert(path).inserted else { continue }
-            if pathFilter.shouldSkip(path) { continue }
-            uniquePaths.append(path)
+            let raw = event.path
+            let path = raw.count > 1 && raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+            if filter.shouldSkip(path) { continue }
+            filtered.append(path)
+        }
+        guard !filtered.isEmpty else { return }
+
+        fsEventProcessQueue.async { [weak self] in
+            guard let self else { return }
+            for p in filtered {
+                self.pendingEventPaths.insert(p)
+            }
+            guard !self.fsEventFlushScheduled else { return }
+            self.fsEventFlushScheduled = true
+            self.fsEventProcessQueue.asyncAfter(deadline: .now() + Self.fsEventCoalesceSeconds) { [weak self] in
+                self?.flushPendingFSEvents()
+            }
+        }
+    }
+
+    private func flushPendingFSEvents() {
+        fsEventFlushScheduled = false
+        guard !pendingEventPaths.isEmpty else { return }
+
+        let batch: [String]
+        if pendingEventPaths.count <= Self.maxPathsPerFSEventFlush {
+            batch = Array(pendingEventPaths)
+            pendingEventPaths.removeAll(keepingCapacity: true)
+        } else {
+            batch = Array(pendingEventPaths.prefix(Self.maxPathsPerFSEventFlush))
+            for p in batch {
+                pendingEventPaths.remove(p)
+            }
+            // Schedule follow-up flush for remaining paths without pegging CPU
+            fsEventFlushScheduled = true
+            fsEventProcessQueue.asyncAfter(deadline: .now() + Self.fsEventCoalesceSeconds) { [weak self] in
+                self?.flushPendingFSEvents()
+            }
         }
 
-        guard !uniquePaths.isEmpty else { return }
+        // Perform all lstat() syscalls OUTSIDE the index lock so searches never stall.
+        var statResults: [(String, FileEntry?)] = []
+        statResults.reserveCapacity(batch.count)
+        for path in batch {
+            statResults.append((path, FastScanner.statEntry(atPath: path)))
+        }
 
+        let config = currentConfiguration()
         var mutated = false
+        var countChanged = false
         var newDirectoriesToScan: [String] = []
+        var removedDirectoryPrefixes: [String] = []
 
         lock.lock()
+        let beforeCount = entries.count
         let currentlyIndexing = isIndexing
-        for path in uniquePaths {
-            if let updated = FastScanner.statEntry(atPath: path) {
+
+        for (path, updatedOpt) in statResults {
+            if let updated = updatedOpt {
                 let isNewDirectory = updated.isDirectory && pathToIndex[path] == nil
                 if let existingIndex = pathToIndex[path] {
                     if entries[existingIndex] != updated {
@@ -251,70 +312,104 @@ public final class IndexManager: @unchecked Sendable {
                 if isNewDirectory && !currentlyIndexing && !(config.skipBundleContents && FastScanner.isBundlePath(path)) {
                     newDirectoriesToScan.append(path)
                 }
-            } else {
-                // Path no longer exists -> remove entry (swap-remove in O(1))
-                if let existingIndex = pathToIndex.removeValue(forKey: path) {
-                    let removedEntry = entries[existingIndex]
-                    let lastIdx = entries.count - 1
-                    if existingIndex != lastIdx {
-                        let moved = entries[lastIdx]
-                        entries[existingIndex] = moved
-                        pathToIndex[moved.path] = existingIndex
-                    }
-                    entries.removeLast()
-                    mutated = true
+            } else if let existingIndex = pathToIndex.removeValue(forKey: path) {
+                let removedEntry = entries[existingIndex]
+                let lastIdx = entries.count - 1
+                if existingIndex != lastIdx {
+                    let moved = entries[lastIdx]
+                    entries[existingIndex] = moved
+                    pathToIndex[moved.path] = existingIndex
+                }
+                entries.removeLast()
+                mutated = true
 
-                    // If a directory was removed or moved away, prune stale descendants.
-                    if removedEntry.isDirectory {
-                        let prefix = path + "/"
-                        let childPaths = pathToIndex.keys.filter { $0.hasPrefix(prefix) }
-                        for childPath in childPaths {
-                            if let childIdx = pathToIndex.removeValue(forKey: childPath) {
-                                let curLast = entries.count - 1
-                                if childIdx != curLast {
-                                    let moved = entries[curLast]
-                                    entries[childIdx] = moved
-                                    pathToIndex[moved.path] = childIdx
-                                }
-                                entries.removeLast()
-                            }
-                        }
-                    }
+                if removedEntry.isDirectory {
+                    removedDirectoryPrefixes.append(path + "/")
                 }
             }
         }
+
+        // Prune descendants of removed directories in a single pass over pathToIndex (instead of one pass per dir).
+        if !removedDirectoryPrefixes.isEmpty {
+            var childPaths: [String] = []
+            for key in pathToIndex.keys {
+                for prefix in removedDirectoryPrefixes where key.hasPrefix(prefix) {
+                    childPaths.append(key)
+                    break
+                }
+            }
+            for childPath in childPaths {
+                if let childIdx = pathToIndex.removeValue(forKey: childPath) {
+                    let curLast = entries.count - 1
+                    if childIdx != curLast {
+                        let moved = entries[curLast]
+                        entries[childIdx] = moved
+                        pathToIndex[moved.path] = childIdx
+                    }
+                    entries.removeLast()
+                }
+            }
+        }
+
+        countChanged = (entries.count != beforeCount)
         lock.unlock()
 
-        // Scan any newly appeared subdirectories outside the lock (capped per batch to avoid storms).
+        // Scan newly created directories asynchronously on background QoS (capped to avoid storms).
         if !newDirectoriesToScan.isEmpty {
-            let subConfig = IndexConfiguration(
-                roots: Array(newDirectoriesToScan.prefix(32)),
-                excludedDirectoryNames: config.excludedDirectoryNames,
-                excludedPathPrefixes: config.excludedPathPrefixes,
-                includeHiddenFiles: config.includeHiddenFiles,
-                skipBundleContents: config.skipBundleContents
-            )
-            let subResult = scanner.scan(configuration: subConfig)
-            if !subResult.entries.isEmpty {
-                lock.lock()
+            let rootsToScan = Array(newDirectoriesToScan.prefix(8))
+            subScanQueue.async { [weak self] in
+                guard let self else { return }
+                let subConfig = IndexConfiguration(
+                    roots: rootsToScan,
+                    excludedDirectoryNames: config.excludedDirectoryNames,
+                    excludedPathPrefixes: config.excludedPathPrefixes,
+                    includeHiddenFiles: config.includeHiddenFiles,
+                    skipBundleContents: config.skipBundleContents
+                )
+                let subResult = self.scanner.scan(configuration: subConfig)
+                guard !subResult.entries.isEmpty else { return }
+
+                self.lock.lock()
+                let prevCount = self.entries.count
                 for subEntry in subResult.entries {
-                    if let idx = pathToIndex[subEntry.path] {
-                        entries[idx] = subEntry
+                    if let idx = self.pathToIndex[subEntry.path] {
+                        self.entries[idx] = subEntry
                     } else {
-                        pathToIndex[subEntry.path] = entries.count
-                        entries.append(subEntry)
+                        self.pathToIndex[subEntry.path] = self.entries.count
+                        self.entries.append(subEntry)
                     }
                 }
-                lock.unlock()
-                mutated = true
+                let added = self.entries.count != prevCount
+                self.lock.unlock()
+
+                if added {
+                    self.notifyStatusThrottled()
+                }
+                self.onIndexMutated?()
+                self.scheduleThrottledCacheSave()
             }
         }
 
         if mutated {
-            notifyStatus()
+            if countChanged {
+                notifyStatusThrottled()
+            }
             onIndexMutated?()
             scheduleThrottledCacheSave()
         }
+    }
+
+    private func notifyStatusThrottled() {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        let elapsed = now - lastIncrementalStatusNotifyTime
+        if elapsed < 2.0 {
+            lock.unlock()
+            return
+        }
+        lastIncrementalStatusNotifyTime = now
+        lock.unlock()
+        notifyStatus()
     }
 
     private func scheduleThrottledCacheSave() {
@@ -328,7 +423,7 @@ public final class IndexManager: @unchecked Sendable {
             guard let self = self else { return }
             self.lock.lock()
             self.pendingCacheSaveWorkItem = nil
-            let shouldSave = self.cacheDirty
+            let shouldSave = self.cacheDirty && !self.isIndexing
             self.cacheDirty = false
             let snapshot = shouldSave ? self.entries : []
             self.lock.unlock()
@@ -338,8 +433,11 @@ public final class IndexManager: @unchecked Sendable {
         }
         pendingCacheSaveWorkItem = item
         lock.unlock()
-        // Persist incremental changes at most once every 60 seconds to avoid constant SSD churn.
-        DispatchQueue.global(qos: .background).asyncAfter(deadline: .now() + 60.0, execute: item)
+        // Persist incremental changes at most once every 5 minutes (also flushed cleanly on quit).
+        DispatchQueue.global(qos: .background).asyncAfter(
+            deadline: .now() + Self.incrementalCacheSaveInterval,
+            execute: item
+        )
     }
 
     private func notifyStatus() {

@@ -11,6 +11,7 @@ import SwiftUI
 final class FloatingSearchWindowController: NSWindowController, NSWindowDelegate, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     private let viewModel: SearchViewModel
     private var previewURLs: [URL] = []
+    private var appObservers: [NSObjectProtocol] = []
 
     init(viewModel: SearchViewModel) {
         self.viewModel = viewModel
@@ -60,6 +61,28 @@ final class FloatingSearchWindowController: NSWindowController, NSWindowDelegate
         }
         viewModel.onHideWindow = { [weak self] in
             self?.hideWindow()
+        }
+
+        let nc = NotificationCenter.default
+        appObservers.append(
+            nc.addObserver(forName: NSApplication.didHideNotification, object: NSApp, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.viewModel.setWindowVisible(false)
+                }
+            }
+        )
+        appObservers.append(
+            nc.addObserver(forName: NSApplication.didUnhideNotification, object: NSApp, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncWindowVisibility()
+                }
+            }
+        )
+    }
+
+    deinit {
+        for obs in appObservers {
+            NotificationCenter.default.removeObserver(obs)
         }
     }
 
@@ -114,7 +137,23 @@ final class FloatingSearchWindowController: NSWindowController, NSWindowDelegate
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {
-        viewModel.setWindowVisible(true)
+        syncWindowVisibility()
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        syncWindowVisibility()
+    }
+
+    private func syncWindowVisibility() {
+        guard let window else {
+            viewModel.setWindowVisible(false)
+            return
+        }
+        let actuallyVisible = window.isVisible
+            && !window.isMiniaturized
+            && !NSApp.isHidden
+            && window.occlusionState.contains(.visible)
+        viewModel.setWindowVisible(actuallyVisible)
     }
 
     // MARK: - QuickLook

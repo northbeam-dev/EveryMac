@@ -6,7 +6,7 @@ public final class AppPreferences: ObservableObject {
 
     private let defaults = UserDefaults.standard
     private let configKey = "EveryMac.IndexConfiguration.v1"
-    private let configMigrationKey = "EveryMac.ConfigMigration.v1_0_2"
+    private let configMigrationKey = "EveryMac.ConfigMigration.v1_0_3"
     private let pinnedKey = "EveryMac.IsPinned"
     private let dockIconKey = "EveryMac.ShowDockIcon"
     private let hotKeyKey = "EveryMac.HotKeyEnabled"

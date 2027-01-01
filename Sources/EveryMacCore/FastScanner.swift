@@ -36,7 +36,7 @@ public final class FastScanner: @unchecked Sendable {
         let skipBundles = configuration.skipBundleContents
         let includeHidden = configuration.includeHiddenFiles
 
-        let lock = NSLock()
+        let condition = NSCondition()
         var pendingDirs: [String] = []
         var visitedDirs = Set<String>()
         var allEntries: [FileEntry] = []
@@ -83,22 +83,22 @@ public final class FastScanner: @unchecked Sendable {
                 while true {
                     if isCancelled() { break }
 
-                    lock.lock()
-                    let nextDir: String?
-                    if let dir = pendingDirs.popLast() {
-                        activeWorkers += 1
-                        nextDir = dir
-                    } else {
-                        nextDir = nil
+                    condition.lock()
+                    while pendingDirs.isEmpty && activeWorkers > 0 && !isCancelled() {
+                        condition.wait(until: Date(timeIntervalSinceNow: 0.25))
                     }
-                    let done = (nextDir == nil && activeWorkers == 0)
-                    lock.unlock()
-
-                    if done { break }
-                    guard let currentDir = nextDir else {
-                        usleep(1000)
-                        continue
+                    if isCancelled() {
+                        condition.broadcast()
+                        condition.unlock()
+                        break
                     }
+                    guard let currentDir = pendingDirs.popLast() else {
+                        condition.broadcast()
+                        condition.unlock()
+                        break
+                    }
+                    activeWorkers += 1
+                    condition.unlock()
 
                     localSubdirs.removeAll(keepingCapacity: true)
                     let openResult = Self.scanSingleDirectory(
@@ -118,12 +118,17 @@ public final class FastScanner: @unchecked Sendable {
                         localSkipped.append(currentDir)
                     }
 
-                    lock.lock()
+                    condition.lock()
                     activeWorkers -= 1
+                    var addedWork = false
                     for sub in localSubdirs {
                         if visitedDirs.insert(sub).inserted {
                             pendingDirs.append(sub)
+                            addedWork = true
                         }
+                    }
+                    if addedWork || (pendingDirs.isEmpty && activeWorkers == 0) {
+                        condition.broadcast()
                     }
                     if localEntries.count >= 4096 {
                         allEntries.append(contentsOf: localEntries)
@@ -131,20 +136,20 @@ public final class FastScanner: @unchecked Sendable {
                         if allEntries.count - lastReportedCount >= 8000 {
                             lastReportedCount = allEntries.count
                             let countSnapshot = lastReportedCount
-                            lock.unlock()
+                            condition.unlock()
                             onProgress?(countSnapshot)
                             continue
                         }
                     }
-                    lock.unlock()
+                    condition.unlock()
                 }
 
                 if !localEntries.isEmpty || !localSkipped.isEmpty {
-                    lock.lock()
+                    condition.lock()
                     allEntries.append(contentsOf: localEntries)
                     skippedProtected.append(contentsOf: localSkipped)
                     let finalCount = allEntries.count
-                    lock.unlock()
+                    condition.unlock()
                     onProgress?(finalCount)
                 }
 
@@ -274,6 +279,7 @@ public final class FastScanner: @unchecked Sendable {
     }
 
     /// Reads metadata for a single path (used by FSEvents incremental updates).
+    /// Pure Swift UTF-8 path splitting avoids `NSString` bridging overhead on hot FSEvents paths.
     public static func statEntry(atPath path: String) -> FileEntry? {
         var st = stat()
         guard lstat(path, &st) == 0 else {
@@ -282,10 +288,19 @@ public final class FastScanner: @unchecked Sendable {
 
         let isDir = (st.st_mode & S_IFMT) == S_IFDIR
         let normalized = normalizePath(path)
-        let nsPath = normalized as NSString
-        let name = nsPath.lastPathComponent
-        let parent = nsPath.deletingLastPathComponent
-        guard !name.isEmpty, name != "/" else { return nil }
+        guard !normalized.isEmpty, normalized != "/" else { return nil }
+
+        let name: String
+        let parent: String
+        if let slashIdx = normalized.lastIndex(of: "/") {
+            let afterSlash = normalized.index(after: slashIdx)
+            name = String(normalized[afterSlash...])
+            parent = slashIdx == normalized.startIndex ? "/" : String(normalized[..<slashIdx])
+        } else {
+            name = normalized
+            parent = ""
+        }
+        guard !name.isEmpty else { return nil }
 
         return FileEntry(
             path: normalized,
@@ -297,56 +312,110 @@ public final class FastScanner: @unchecked Sendable {
         )
     }
 
-    /// Precomputed, allocation-light path filter for high-volume FSEvents batches.
+    /// Precomputed, allocation-free UTF-8 path filter for high-volume FSEvents batches.
     public struct PathFilter: Sendable {
-        private let excludedNames: Set<String>
-        private let excludedPrefixes: [String]
+        private let excludedNamesUTF8: [[UInt8]]
+        private let excludedNameFirstBytes: Set<UInt8>
+        private let excludedNameLengths: Set<Int>
+        private let excludedPrefixesUTF8: [[UInt8]]
+        private let bundleExtensionsUTF8: [[UInt8]]
+        private let bundleExtLengths: Set<Int>
         private let includeHiddenFiles: Bool
         private let skipBundleContents: Bool
 
         public init(configuration: IndexConfiguration) {
-            self.excludedNames = Set(configuration.excludedDirectoryNames)
-            self.excludedPrefixes = configuration.excludedPathPrefixes.map { FastScanner.normalizePath($0) }
+            let uniqueNames = Array(Set(configuration.excludedDirectoryNames)).filter { !$0.isEmpty }
+            let nameBytes = uniqueNames.map { Array($0.utf8) }
+            self.excludedNamesUTF8 = nameBytes
+            self.excludedNameFirstBytes = Set(nameBytes.compactMap(\.first))
+            self.excludedNameLengths = Set(nameBytes.map(\.count))
+            self.excludedPrefixesUTF8 = configuration.excludedPathPrefixes.compactMap { raw in
+                let norm = FastScanner.normalizePath(raw)
+                return norm.isEmpty ? nil : Array(norm.utf8)
+            }
+            let extBytes = FastScanner.bundleExtensions.map { Array($0.utf8) }
+            self.bundleExtensionsUTF8 = extBytes
+            self.bundleExtLengths = Set(extBytes.map(\.count))
             self.includeHiddenFiles = configuration.includeHiddenFiles
             self.skipBundleContents = configuration.skipBundleContents
         }
 
         public func shouldSkip(_ path: String) -> Bool {
-            let normalized = FastScanner.normalizePath(path)
-
-            for prefix in excludedPrefixes {
-                if normalized == prefix || normalized.hasPrefix(prefix + "/") {
-                    return true
+            var mutablePath = path
+            return mutablePath.withUTF8 { buf -> Bool in
+                var count = buf.count
+                guard count > 0 else { return true }
+                while count > 1 && buf[count - 1] == 0x2F { // trim trailing '/'
+                    count -= 1
                 }
-            }
 
-            let components = normalized.split(separator: "/")
-            if let last = components.last, !includeHiddenFiles, last.hasPrefix(".") {
-                return true
-            }
-
-            for comp in components {
-                let s = String(comp)
-                if excludedNames.contains(s) {
-                    return true
+                // 1. Fast prefix match on raw UTF-8 bytes (rejects high-churn Library/cache subtrees in O(1))
+                for prefix in excludedPrefixesUTF8 {
+                    let pLen = prefix.count
+                    if count >= pLen && (count == pLen || buf[pLen] == 0x2F) {
+                        var match = true
+                        for i in 0..<pLen where buf[i] != prefix[i] {
+                            match = false
+                            break
+                        }
+                        if match { return true }
+                    }
                 }
-                if !includeHiddenFiles && s.hasPrefix(".") {
-                    return true
-                }
-            }
 
-            if skipBundleContents && components.count > 1 {
-                // Skip files strictly inside a bundle, while keeping the bundle itself.
-                for comp in components.dropLast() {
-                    if let dot = comp.lastIndex(of: ".") {
-                        let ext = comp[comp.index(after: dot)...].lowercased()
-                        if FastScanner.bundleExtensions.contains(ext) {
-                            return true
+                // 2. Single-pass zero-allocation UTF-8 scan over path components
+                var idx = 0
+                while idx < count {
+                    while idx < count && buf[idx] == 0x2F { idx += 1 }
+                    if idx >= count { break }
+                    let compStart = idx
+                    var lastDot = -1
+                    while idx < count && buf[idx] != 0x2F {
+                        if buf[idx] == 0x2E { lastDot = idx }
+                        idx += 1
+                    }
+                    let compLen = idx - compStart
+                    let isLastComponent = (idx >= count)
+
+                    // Hidden file/folder check
+                    if !includeHiddenFiles && buf[compStart] == 0x2E {
+                        return true
+                    }
+
+                    // Excluded directory name check (only compare bytes when first byte + length match)
+                    if excludedNameFirstBytes.contains(buf[compStart]) && excludedNameLengths.contains(compLen) {
+                        for name in excludedNamesUTF8 where name.count == compLen && name[0] == buf[compStart] {
+                            var match = true
+                            for j in 1..<compLen where buf[compStart + j] != name[j] {
+                                match = false
+                                break
+                            }
+                            if match { return true }
+                        }
+                    }
+
+                    // Skip files strictly inside a bundle, while keeping the bundle itself
+                    if skipBundleContents && !isLastComponent && lastDot > compStart && lastDot + 1 < idx {
+                        let extStart = lastDot + 1
+                        let extLen = idx - extStart
+                        if bundleExtLengths.contains(extLen) {
+                            for ext in bundleExtensionsUTF8 where ext.count == extLen {
+                                var match = true
+                                for j in 0..<extLen {
+                                    var b = buf[extStart + j]
+                                    if b >= 0x41 && b <= 0x5A { b &+= 32 } // ASCII lowercase
+                                    if b != ext[j] {
+                                        match = false
+                                        break
+                                    }
+                                }
+                                if match { return true }
+                            }
                         }
                     }
                 }
+
+                return false
             }
-            return false
         }
     }
 

@@ -1,10 +1,12 @@
 import Foundation
 
 /// Compact binary cache for persisting the indexed `FileEntry` list to disk.
-/// Loading 250,000 entries typically completes in under 120ms so EveryMac starts ready to search.
+/// Uses chunked streaming writes (`withUTF8`) so saving 500k+ entries uses ~1 MB peak RAM
+/// instead of allocating hundreds of megabytes of temporary buffers.
 public final class IndexCache: Sendable {
     private static let magic: UInt32 = 0x4556_4D43 // "EVMC"
     private static let formatVersion: UInt32 = 1
+    private static let writeFlushThreshold = 1024 * 1024 // 1 MB chunk buffer
 
     public let cacheFileURL: URL
 
@@ -24,33 +26,73 @@ public final class IndexCache: Sendable {
         let dir = cacheFileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        var data = Data()
-        data.reserveCapacity(entries.count * 72 + 16)
+        let tmpURL = dir.appendingPathComponent(".\(cacheFileURL.lastPathComponent).\(UUID().uuidString).tmp")
+        FileManager.default.createFile(atPath: tmpURL.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: tmpURL)
 
-        appendUInt32(&data, Self.magic)
-        appendUInt32(&data, Self.formatVersion)
-        appendUInt32(&data, UInt32(entries.count))
-
-        for entry in entries {
-            let pathBytes = Array(entry.path.utf8)
-            let nameBytes = Array(entry.name.utf8)
-            let parentBytes = Array(entry.parentPath.utf8)
-
-            appendUInt32(&data, UInt32(pathBytes.count))
-            data.append(contentsOf: pathBytes)
-
-            appendUInt16(&data, UInt16(min(nameBytes.count, Int(UInt16.max))))
-            data.append(contentsOf: nameBytes.prefix(Int(UInt16.max)))
-
-            appendUInt32(&data, UInt32(parentBytes.count))
-            data.append(contentsOf: parentBytes)
-
-            data.append(entry.isDirectory ? 1 : 0)
-            appendInt64(&data, entry.size)
-            appendInt64(&data, entry.modifiedTimestamp)
+        var succeeded = false
+        defer {
+            try? handle.close()
+            if !succeeded {
+                try? FileManager.default.removeItem(at: tmpURL)
+            }
         }
 
-        try data.write(to: cacheFileURL, options: .atomic)
+        var buffer = Data()
+        buffer.reserveCapacity(Self.writeFlushThreshold + 4096)
+
+        func flushIfNeeded(force: Bool = false) throws {
+            if force ? !buffer.isEmpty : buffer.count >= Self.writeFlushThreshold {
+                try handle.write(contentsOf: buffer)
+                buffer.removeAll(keepingCapacity: true)
+            }
+        }
+
+        appendUInt32(&buffer, Self.magic)
+        appendUInt32(&buffer, Self.formatVersion)
+        appendUInt32(&buffer, UInt32(entries.count))
+
+        for entry in entries {
+            var path = entry.path
+            path.withUTF8 { utf8 in
+                appendUInt32(&buffer, UInt32(utf8.count))
+                if let base = utf8.baseAddress, !utf8.isEmpty {
+                    buffer.append(base, count: utf8.count)
+                }
+            }
+
+            var name = entry.name
+            name.withUTF8 { utf8 in
+                let clamped = min(utf8.count, Int(UInt16.max))
+                appendUInt16(&buffer, UInt16(clamped))
+                if let base = utf8.baseAddress, clamped > 0 {
+                    buffer.append(base, count: clamped)
+                }
+            }
+
+            var parent = entry.parentPath
+            parent.withUTF8 { utf8 in
+                appendUInt32(&buffer, UInt32(utf8.count))
+                if let base = utf8.baseAddress, !utf8.isEmpty {
+                    buffer.append(base, count: utf8.count)
+                }
+            }
+
+            buffer.append(entry.isDirectory ? 1 : 0)
+            appendInt64(&buffer, entry.size)
+            appendInt64(&buffer, entry.modifiedTimestamp)
+
+            try flushIfNeeded()
+        }
+
+        try flushIfNeeded(force: true)
+        try handle.close()
+
+        // Atomic replacement on APFS/HFS+
+        if rename(tmpURL.path, cacheFileURL.path) != 0 {
+            _ = try FileManager.default.replaceItemAt(cacheFileURL, withItemAt: tmpURL)
+        }
+        succeeded = true
     }
 
     public func load() -> [FileEntry]? {

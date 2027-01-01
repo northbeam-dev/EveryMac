@@ -108,10 +108,67 @@ struct EveryMacCoreSwiftTests {
         #expect(filter.shouldSkip("\(home)/Library/Application Support/orca/agent.db-wal"))
         #expect(filter.shouldSkip("\(home)/Library/Caches/Google/Chrome/Default/Cache/f_001"))
         #expect(filter.shouldSkip("\(home)/Library/HTTPStorages/com.example/storage.sqlite"))
+        #expect(filter.shouldSkip("\(home)/Library/pnpm/store/v3/files/abc"))
+        #expect(filter.shouldSkip("\(home)/.local/share/pi-node/node"))
         #expect(filter.shouldSkip("/Library/Caches/com.apple.iconservices.store/12345"))
         #expect(filter.shouldSkip("/private/var/folders/n3/abc/T/tmp.xyz"))
-        #expect(!filter.shouldSkip("\(home)/Documents/project/report.pdf"))
+        #expect(filter.shouldSkip("\(home)/Documents/project/.next/cache/webpack/0.pack"))
+        #expect(filter.shouldSkip("\(home)/Documents/project/.system_generated/steps/1/output.txt"))
+        #expect(filter.shouldSkip("/Applications/Safari.app/Contents/MacOS/Safari"))
         #expect(!filter.shouldSkip("/Applications/Safari.app"))
+        #expect(!filter.shouldSkip("\(home)/Documents/project/report.pdf"))
+        #expect(!filter.shouldSkip("\(home)/Documents/中文目录/财务报表_2027.xlsx"))
+    }
+
+    @Test("PathFilter with includeHiddenFiles=true still excludes noisy caches while keeping user dotfiles")
+    func testPathFilterWithHiddenFilesEnabled() {
+        let home = NSHomeDirectory()
+        var config = IndexConfiguration.default()
+        config.includeHiddenFiles = true
+        let filter = FastScanner.PathFilter(configuration: config)
+
+        #expect(!filter.shouldSkip("\(home)/.zshrc"))
+        #expect(!filter.shouldSkip("\(home)/Documents/proj/.env"))
+        #expect(filter.shouldSkip("\(home)/.cache/huggingface/hub/blob"))
+        #expect(filter.shouldSkip("\(home)/Documents/proj/.git/objects/ab/1234"))
+        #expect(filter.shouldSkip("\(home)/Documents/proj/.tmp/scratch.bin"))
+        #expect(filter.shouldSkip("\(home)/Documents/proj/node_modules/react/index.js"))
+    }
+
+    @Test("Streaming IndexCache round-trips large multi-megabyte payload accurately")
+    func testStreamingIndexCacheLargeRoundTrip() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EveryMacCacheStream-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        // Exceeds 1 MB writeFlushThreshold to exercise multi-chunk streaming flush + atomic rename
+        var entries: [FileEntry] = []
+        entries.reserveCapacity(12_000)
+        for i in 0..<12_000 {
+            let parent = "/Users/tester/Documents/项目归档/子目录_\(i % 40)"
+            let name = "性能压测文档_\(String(format: "%05d", i)).pdf"
+            entries.append(
+                FileEntry(
+                    path: "\(parent)/\(name)",
+                    name: name,
+                    parentPath: parent,
+                    isDirectory: (i % 50 == 0),
+                    size: Int64(i * 1024),
+                    modifiedTimestamp: Int64(1_700_000_000 + i)
+                )
+            )
+        }
+
+        let cacheURL = tempRoot.appendingPathComponent("index.v1.bin")
+        let cache = IndexCache(cacheFileURL: cacheURL)
+        try cache.save(entries: entries)
+
+        let loaded = try #require(cache.load())
+        #expect(loaded.count == entries.count)
+        #expect(loaded.first == entries.first)
+        #expect(loaded.last == entries.last)
+        #expect(loaded[6000] == entries[6000])
     }
 
     @Test("QueryEngine top-K selection matches full sort identically including tie-breakers")
